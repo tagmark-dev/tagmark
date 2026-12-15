@@ -1,0 +1,36 @@
+# Keys that are public by design. They ship in client-side code on purpose,
+# so finding one in agent context is not a near miss. They are reported in
+# their own section and never counted.
+#
+# An entry either detects a key itself (regex + keywords) or reclassifies a
+# match from an existing rule (from_rule) when a condition holds.
+
+[[public]]
+id = "stripe-publishable-key"
+regex = '''\b(pk_(?:test|live)_[a-zA-Z0-9]{10,99})\b'''
+keywords = ["pk_test_", "pk_live_"]
+
+[[public]]
+id = "supabase-publishable-key"
+regex = '''\b(sb_publishable_[a-zA-Z0-9_-]{20,64})'''
+keywords = ["sb_publishable_"]
+
+# Legacy Supabase anon keys are JWTs whose payload says role "anon".
+# A "service_role" payload is a real secret and stays a near miss.
+[[public]]
+id = "supabase-anon-key"
+from_rule = "jwt"
+jwt_role = "anon"
+jwt_issuer_prefix = "supabase"
+
+# A Google API key is public when it is the apiKey of a Firebase web config:
+# the key_label property of an object that holds one of the context markers,
+# or a variable named by env_label with a marker within context_window bytes.
+# Anywhere else it stays a near miss, however close a config is.
+[[public]]
+id = "firebase-web-api-key"
+from_rule = "gcp-api-key"
+context = ["authDomain", "firebaseapp.com", "messagingSenderId", "firebaseConfig", "firebaseio.com", "firebasestorage.app"]
+context_window = 600
+key_label = '''(?i)\bapi_?key["'\x60]?\s*[:=]\s*["'\x60]?$'''
+env_label = '''(?i)\b\w*firebase\w*api_?key["'\x60]?\s*[:=]\s*["'\x60]?$'''

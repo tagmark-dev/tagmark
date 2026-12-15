@@ -1,0 +1,10 @@
+# Rules Tagmark adds to the vendored Gitleaks set. Keep this short: only
+# provider-specific formats that Gitleaks lacks and that the public-by-design
+# list needs a secret counterpart for.
+
+[[rules]]
+id = "supabase-secret-key"
+description = "Supabase secret API key (the server-side counterpart of sb_publishable_)."
+regex = '''\b(sb_secret_[a-zA-Z0-9_-]{20,64})'''
+entropy = 3
+keywords = ["sb_secret_"]

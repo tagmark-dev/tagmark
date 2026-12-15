@@ -1,0 +1,119 @@
+# How Tagmark treats Gitleaks rules of the form "a label containing the
+# provider's name, then = or :, then a value". There are 95 of them. Every
+# one must appear in exactly one list below (a test enforces it), so a rule
+# added upstream has to be classified before it ships.
+#
+# Background: on real transcripts heroku-api-key reported dozens of app and
+# request IDs as keys, because its value is a bare UUID and the label only
+# had to contain "heroku".
+
+# Client and application IDs. They identify an app; they are not credentials
+# and there is nothing to rotate. Not loaded.
+not_secrets = [
+    "adobe-client-id",
+    "asana-client-id",
+    "bitbucket-client-id",
+    "discord-client-id",
+    "linkedin-client-id",
+    "looker-client-id",
+    "messagebird-client-id",
+    "new-relic-user-api-id",
+    "plaid-client-id",
+    "sendbird-access-id",
+]
+
+# The value has no shape of its own (a UUID, hex, or a run of letters and
+# digits), so the label is the only evidence. The label must also name a
+# credential: key, token, secret, auth, pass, pwd, cred or bearer.
+label_must_name_credential = [
+    "adafruit-api-key",
+    "airtable-api-key",
+    "algolia-api-key",
+    "alibaba-secret-key",
+    "asana-client-secret",
+    "atlassian-api-token",
+    "bitbucket-client-secret",
+    "bittrex-access-key",
+    "bittrex-secret-key",
+    "cloudflare-api-key",
+    "cloudflare-global-api-key",
+    "codecov-access-token",
+    "coinbase-access-token",
+    "confluent-access-token",
+    "confluent-secret-key",
+    "contentful-delivery-api-token",
+    "datadog-access-token",
+    "discord-api-token",
+    "discord-client-secret",
+    "droneci-access-token",
+    "dropbox-api-token",
+    "etsy-access-token",
+    "facebook-secret",
+    "fastly-api-token",
+    "finicity-api-token",
+    "finicity-client-secret",
+    "finnhub-access-token",
+    "flickr-access-token",
+    "freshbooks-access-token",
+    "gitter-access-token",
+    "heroku-api-key",
+    "hubspot-api-key",
+    "intercom-api-key",
+    "jfrog-api-key",
+    "jfrog-identity-token",
+    "kraken-access-token",
+    "kucoin-access-token",
+    "kucoin-secret-key",
+    "launchdarkly-access-token",
+    "linear-client-secret",
+    "linkedin-client-secret",
+    "looker-client-secret",
+    "mailgun-signing-key",
+    "mattermost-access-token",
+    "messagebird-api-token",
+    "netlify-access-token",
+    "nytimes-access-token",
+    "plaid-secret-key",
+    "rapidapi-access-token",
+    "sendbird-access-token",
+    "sentry-access-token",
+    "sidekiq-secret",
+    "snyk-api-token",
+    "sonar-api-token",
+    "squarespace-access-token",
+    "sumologic-access-token",
+    "travisci-access-token",
+    "twitch-api-token",
+    "twitter-access-secret",
+    "twitter-api-key",
+    "twitter-api-secret",
+    "zendesk-secret-key",
+]
+
+# The value carries its own prefix or structure (NRAK-..., pk.x.y,
+# live_...). Left as Gitleaks has them.
+value_is_specific = [
+    "beamer-api-token",
+    "defined-networking-api-token",
+    "dropbox-long-lived-api-token",
+    "dropbox-short-lived-api-token",
+    "gocardless-api-token",
+    "hashicorp-tf-password",
+    "lob-api-key",
+    "lob-pub-api-key",
+    "mailchimp-api-key",
+    "mailgun-private-api-token",
+    "mailgun-pub-key",
+    "mapbox-api-token",
+    "new-relic-browser-api-token",
+    "new-relic-insert-key",
+    "new-relic-user-api-key",
+    "plaid-api-token",
+    "telegram-bot-api-token",
+    "twitter-access-token",
+    "twitter-bearer-token",
+    "typeform-api-token",
+    "yandex-access-token",
+    "yandex-api-key",
+    "yandex-aws-access-token",
+]

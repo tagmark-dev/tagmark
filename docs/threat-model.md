@@ -1,0 +1,83 @@
+# Tagmark threat model
+
+*What Tagmark detects, what it doesn't, and exactly what the client sends. Public.*
+
+## What Tagmark is
+
+A safety net. It tells you when context your AI coding agents sent out has been used outside your control, and which real secrets entered that context. It is not a firewall and not a tamper-proof monitor.
+
+## Threats in scope
+
+| Threat | Example | How Tagmark detects it |
+| --- | --- | --- |
+| Provider breach | An attacker copies requests at an inference provider's front door | Prompt canary used outside, after the session |
+| Reseller or router logging | A cheap reseller logs prompts and passes them on | Prompt canary or route probe used outside; route identified |
+| Scraping of URLs in prompts | A provider fetches URLs from prompts days later | URL canary fetched from a non-provider-tool source |
+| Leaky MCP server, plugin or web tool | A community MCP server forwards what it receives | Prompt canary used outside; likely path on the leak card |
+| Prompt injection or malicious tool reading files | A tool reads a decoy file and sends it out | Workspace decoy used outside (v1) |
+| Secrets entering agent context | An agent reads `.env` or prints a token | Near miss, from transcripts (`tagmark scan`) or hooks (v1) |
+| Secrets saved in local agent settings | Clicking "always allow" writes a token into `.claude/settings.local.json` | Local settings check in `tagmark scan` (separate from transcript near misses) |
+| Context to code | A secret from context ends up in a committed file | Near-miss fingerprint matched in a repo file or commit (v1) |
+| Broken setup | A hook stops running after an agent update | Machine shows as uncovered; challenge canaries fail (v1) |
+
+## Out of scope
+
+- **Prevention.** Tagmark reports. Blocking is left to agents' sandboxes, credential masking and firewalls; Tagmark can recommend and test them.
+- **A developer who deliberately forges the client.** The client is open source and runs on the developer's machine. Tagmark catches breakage and removed hooks; it does not claim to stop a determined insider, the way a smoke detector doesn't claim to stop arson.
+- **Proof of absence.** No firing does not prove no leak: a party that logs data but never uses it stays invisible. Tagmark reports "not evaluated", never "safe".
+- **Local model runners.** No hooks to attach to, and no remote inference.
+- **Repository secret scanning.** Use GitHub secret scanning, GitGuardian or a pre-commit hook.
+
+## What the client sends
+
+### `tagmark scan`
+
+Nothing. It runs offline. Output stays on your machine and never contains a secret value.
+
+### `tagmark hook` (hosted service)
+
+| Sent | Never sent |
+| --- | --- |
+| Session ID, start and end times, agent and version | Prompts or model responses |
+| Repo identifier, branch and commit at session end | Source code or file contents |
+| Route: provider or router base URL (scheme, host and port; never the path; the service cuts anything more an older client sent before storing it), configured MCP servers | Secret values (near misses are keyed fingerprints; the key stays on your machine) |
+| The canary minted for the session | Model credentials or API keys |
+| Near-miss metadata: type, fingerprint, source (file read, shell output, MCP result, typed), repo | Anything from your shell environment beyond the above |
+| Hook errors and client version | |
+
+`tagmark init` also asks the service which org your API key belongs to and keeps the answer, an opaque ID, in `config.toml`. The request carries the key and nothing about your machine. When you replace a key, `init` uses the ID to tell a new key for the same org, which keeps the reports still waiting to be sent, from another org's key. With another org's key, or when the service cannot say, everything held for the old key is discarded and never sent with the new one. `config.toml` also holds an `epoch`, a random ID that changes when that happens; each waiting report is marked with it on disk so that one written by a hook that was already running is discarded too. The epoch never leaves your machine.
+
+### Route probe (GitHub Action, in your CI)
+
+| Sent to Tagmark | Never sent to Tagmark |
+| --- | --- |
+| Route: provider or router base URL (scheme, host and port; never the path) | Your model key. It goes to the route you listed and nowhere else; redirects are not followed |
+| Model name, repo identifier, CI run number and attempt, probe version | The route's answer. The probe discards it unread |
+| Whether the route answered: HTTP status, or one of `timeout`, `network`, `redirect` | The path of a gateway URL, or any error text |
+
+The probe sends the route one short request holding only a canary, with no tools. A client key can read back the base URLs of routes its org's sessions used (the probe lists the ones a run left out).
+
+## What the hosted service sees
+
+- The metadata above.
+- The IP address your machine's background sender connects from, like any web service. Tagmark keeps it per machine to tell your own use of a canary from someone else's. The client does not look up or send its address.
+- Requests to its canary listeners: source IP, user agent, time, and for DNS the resolver's IP. These come from whoever used the canary, not from you.
+
+## Evidence levels
+
+Every number Tagmark shows is labelled:
+
+- **Observed:** seen by Tagmark's own infrastructure (a canary firing). A developer can't erase it afterwards.
+- **Client-reported:** sent by the client on the developer's machine (near misses, coverage).
+- **Not evaluated:** Tagmark had no way to observe it.
+
+## Known limits
+
+- Hooks don't see every piece of context (auto-loaded, compacted or attached content), so near-miss counts are a floor.
+- Some tool output reaches the model before anything can stop it; the answer is detection and rotation.
+- DNS firings show a resolver's IP, so attribution relies more on timing.
+- Session start and end times come from the developer's machine. A wrong clock moves the line between "during the session" and "after it".
+- People who share one public address (an office, a VPN) look alike: a colleague using your canary during your session reads as your own use.
+- A probe result is "none observed" or a leak, never a pass. A route that keeps prompts and never uses them stays invisible to a probe too.
+- Route probes reach only routes that speak the Anthropic Messages API with an API key. Bedrock, Vertex and Foundry routes show as "not probed".
+- First-tier providers (Anthropic, OpenAI directly) were not implicated in the 2026 Dragos research; teams on them will rarely see a firing.
