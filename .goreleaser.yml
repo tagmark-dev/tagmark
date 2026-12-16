@@ -59,7 +59,7 @@ homebrew_casks:
       owner: tagmark-dev
       name: homebrew-tap
       branch: main
-      token: '{{ index .Env "HOMEBREW_TAP_TOKEN" }}'
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     commit_author:
       name: tagmark-release
       email: release@tagmark.dev
