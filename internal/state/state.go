@@ -190,6 +190,20 @@ func (d Dir) ClaimIn(sessionID, epoch string) (c Canary, ok bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return Canary{}, false, err
 	}
+	// Serialize pool claims across concurrent hooks and threads. On Windows,
+	// MoveFileExW opens the source path and renames the handle in two steps, so
+	// concurrent renames of the same pool file can steal an already-claimed
+	// temporary file. An O_CREATE|O_EXCL lock file is atomic on both POSIX and
+	// NTFS.
+	if unlock, ok := d.claimLock(); ok {
+		defer unlock()
+	}
+	// Re-check after taking the lock in case another hook claimed for this session.
+	if c, err := readCanary(dst); err == nil {
+		return c, true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return Canary{}, false, err
+	}
 	for _, name := range jsonFiles(d.path("pool")) {
 		src := d.path("pool", name)
 		if c, err := readCanary(src); err != nil || c.Epoch != epoch {
@@ -207,8 +221,13 @@ func (d Dir) ClaimIn(sessionID, epoch string) (c Canary, ok bool, err error) {
 			os.Remove(held)
 		case errors.Is(err, fs.ErrExist):
 			os.Rename(held, src) // back to the pool
+		case errors.Is(err, fs.ErrNotExist):
+			continue // another claimant took it concurrently
 		default: // no hard links here
 			if err := os.Rename(held, dst); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
 				os.Rename(held, src)
 				return Canary{}, false, err
 			}
@@ -222,6 +241,24 @@ func (d Dir) ClaimIn(sessionID, epoch string) (c Canary, ok bool, err error) {
 		return c, err == nil, err
 	}
 	return Canary{}, false, nil
+}
+
+// claimLock briefly serializes pool claims via an O_CREATE|O_EXCL lock file.
+func (d Dir) claimLock() (func(), bool) {
+	p := d.path("sessions", ".claim.lock")
+	for attempt := 0; attempt < 250; attempt++ {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			return func() { os.Remove(p) }, true
+		}
+		if info, statErr := os.Stat(p); statErr == nil && time.Since(info.ModTime()) > 5*time.Second {
+			os.Remove(p)
+			continue
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return nil, false
 }
 
 // Unclaim takes away the canary the session claimed under epoch, so its
