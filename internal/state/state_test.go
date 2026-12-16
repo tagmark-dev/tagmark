@@ -3,6 +3,7 @@ package state
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -94,12 +95,14 @@ func TestFilesArePrivate(t *testing.T) {
 	}
 	d.AddToPool(Canary{ID: "a", Token: "a", URL: "u"})
 	d.Enqueue(Event{Type: "session_end", At: time.Now()})
-	filepath.Walk(string(d), func(p string, info os.FileInfo, err error) error {
-		if err == nil && info.Mode().Perm()&0o077 != 0 {
-			t.Errorf("%s is readable by others (%v)", p, info.Mode().Perm())
-		}
-		return nil
-	})
+	if runtime.GOOS != "windows" {
+		filepath.Walk(string(d), func(p string, info os.FileInfo, err error) error {
+			if err == nil && info.Mode().Perm()&0o077 != 0 {
+				t.Errorf("%s is readable by others (%v)", p, info.Mode().Perm())
+			}
+			return nil
+		})
+	}
 	cfg, err := d.LoadConfig()
 	if err != nil || !cfg.Ready() || cfg.APIKey != "k" {
 		t.Errorf("config round trip: %+v %v", cfg, err)
