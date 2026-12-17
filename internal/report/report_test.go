@@ -269,7 +269,11 @@ func TestNoSecretValuesInLabels(t *testing.T) {
 		if rep.Summary.UniqueSecrets < 1 {
 			t.Fatal("the near miss in the MCP result was not found")
 		}
-		for name, fn := range map[string]func(io.Writer, *scan.Report) error{"text": report.Text, "json": report.JSON} {
+		for name, fn := range map[string]func(io.Writer, *scan.Report) error{
+			"text":         report.Text,
+			"text-verbose": func(w io.Writer, r *scan.Report) error { return report.TextWithOptions(w, r, report.TextOptions{Verbose: true}) },
+			"json":         report.JSON,
+		} {
 			out := render(t, fn, rep)
 			if n := leaks(out); n > 0 {
 				t.Errorf("%s output holds fragments of %d credentials that were in labels", name, n)
@@ -302,7 +306,9 @@ func TestNoSecretValuesInLabels(t *testing.T) {
 	// Control 2: ordinary names are printed as they are.
 	plain := names{cwd: "/Users/dev/work/app", folder: "-Users-dev-work-app", server: "vault", quietServer: "tracker", tool: "Deploy", session: "s1"}
 	rep := run(t, write(plain, body))
-	out := render(t, report.Text, rep)
+	out := render(t, func(w io.Writer, r *scan.Report) error {
+		return report.TextWithOptions(w, r, report.TextOptions{Verbose: true})
+	}, rep)
 	for _, want := range []string{"repo: /Users/dev/work/app ", "MCP result (vault)", "mcp__tracker", "Deploy"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("control: text report lacks %q", want)
@@ -480,5 +486,120 @@ func TestLocalSettingsReport(t *testing.T) {
 	}
 	if strings.Contains(locText, "\x1b") {
 		t.Errorf("ANSI escape sequence leaked into LocateText: %q", locText)
+	}
+
+	// Concise default text omits zero Not-evaluated counters and verbose parser
+	// telemetry; Verbose prints full comma-formatted parser counts.
+	big := &scan.Report{
+		Fingerprint: scan.KeyInfo{KeyID: "k1"},
+		Scanned: scan.Scanned{
+			Sessions:    1083,
+			Repos:       275,
+			ToolCalls:   111585,
+			ToolResults: 111579,
+			TextUnits:   map[string]int{"typed": 21431, "file_read": 30209, "shell_output": 90940, "mcp_result": 35758},
+		},
+		Summary: scan.Summary{SessionsEvaluated: 1080, SessionsTotal: 1083},
+	}
+	conciseOut := render(t, report.Text, big)
+	if !strings.Contains(conciseOut, "1,083 sessions in 275 repos") || strings.Contains(conciseOut, "Text scanned:") || strings.Contains(conciseOut, "0 unparseable") {
+		t.Errorf("concise report format unexpected:\n%s", conciseOut)
+	}
+	verboseOut := render(t, func(w io.Writer, r *scan.Report) error {
+		return report.TextWithOptions(w, r, report.TextOptions{Verbose: true})
+	}, big)
+	for _, want := range []string{"1,083 sessions in 275 repos", "21,431 typed", "111,585 tool calls", "111,579 tool results", "30,209 file read", "90,940 shell", "35,758 MCP pieces"} {
+		if !strings.Contains(verboseOut, want) {
+			t.Errorf("comma formatting missing %q:\n%s", want, verboseOut)
+		}
+	}
+
+	// LocateText deduplicates same-line "other" rows, hides redundant session UUID
+	// when filename already equals <session>.jsonl, and suppresses redundant "claims: exp=none".
+	var dedupBuf bytes.Buffer
+	err = report.LocateText(&dedupBuf, &scan.LocateReport{
+		Query:          "all",
+		All:            true,
+		IncludeContext: true,
+		Fingerprint:    scan.KeyInfo{KeyID: "k1"},
+		Matched:        []string{"deadbeef01234567"},
+		Locations: []scan.Location{
+			{
+				Fingerprint: "deadbeef01234567",
+				Type:        "jwt",
+				Expiry:      "no_expiry",
+				File:        "~/.claude/projects/-app/abc-123.jsonl",
+				Line:        42,
+				SessionID:   "abc-123",
+				Source:      "agent_command",
+				Claims:      "exp=none",
+				Context:     "token=[REDACTED]",
+				Occurrences: 1,
+			},
+			{
+				Fingerprint: "deadbeef01234567",
+				Type:        "jwt",
+				Expiry:      "no_expiry",
+				File:        "~/.claude/projects/-app/abc-123.jsonl",
+				Line:        42,
+				SessionID:   "abc-123",
+				Source:      "other",
+				Claims:      "exp=none",
+				Context:     "token=[REDACTED]",
+				Occurrences: 1,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dedupText := dedupBuf.String()
+	if strings.Contains(dedupText, "2. ") || strings.Contains(dedupText, "session abc-123") || strings.Contains(dedupText, "claims:") {
+		t.Errorf("LocateText failed to declutter duplicate/redundant fields:\n%s", dedupText)
+	}
+
+	// LocateText --locate all --context: grouped, capped with "+N more", claims/context shown, zero secrets leaked.
+	locAll, err := scan.Locate(context.Background(), scan.Options{
+		Root:    testutil.Projects(),
+		Key:     testutil.Key(),
+		Rules:   set,
+		Context: true,
+		Version: "test",
+	}, "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allBuf bytes.Buffer
+	if err := report.LocateText(&allBuf, locAll); err != nil {
+		t.Fatal(err)
+	}
+	allText := allBuf.String()
+	for _, want := range []string{"all findings", "claims:", "context:", "[REDACTED]", "more location", "Keep output local"} {
+		if !strings.Contains(allText, want) {
+			t.Errorf("LocateText all --context missing %q:\n%s", want, allText)
+		}
+	}
+	if leaked := testutil.Leaks(secrets, allText); len(leaked) > 0 {
+		t.Errorf("LocateText all --context leaked secrets: %v", leaked)
+	}
+
+	// Styling respects CLICOLOR_FORCE and NO_COLOR.
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("CLICOLOR_FORCE", "1")
+	t.Setenv("NO_COLOR", "")
+	var colorBuf bytes.Buffer
+	if err := report.LocateText(&colorBuf, locAll); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(colorBuf.String(), "\x1b[") {
+		t.Error("expected ANSI styling when CLICOLOR_FORCE=1 and NO_COLOR is unset")
+	}
+	t.Setenv("NO_COLOR", "1")
+	var noColorBuf bytes.Buffer
+	if err := report.LocateText(&noColorBuf, locAll); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(noColorBuf.String(), "\x1b[") {
+		t.Error("ANSI escape leaked when NO_COLOR=1")
 	}
 }

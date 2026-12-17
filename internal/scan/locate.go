@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/tagmark-dev/tagmark/internal/fingerprint"
 	"github.com/tagmark-dev/tagmark/internal/rules"
@@ -19,17 +22,22 @@ import (
 // MinLocatePrefix is the shortest fingerprint prefix accepted by Locate.
 const MinLocatePrefix = 6
 
-// LocateReport holds the transcript file and line locations for a queried
-// fingerprint prefix. It carries metadata only: never a secret value or text
-// excerpt.
+// LocateReport holds the transcript file and line locations for one or more
+// queried fingerprint prefixes (or all findings). Unless IncludeContext is
+// requested, it carries metadata only; when IncludeContext is true, Context
+// carries a short single-line snippet with every matched secret replaced by
+// [REDACTED].
 type LocateReport struct {
-	SchemaVersion int                `json:"schema_version"`
-	Tool          ToolInfo           `json:"tool"`
-	Fingerprint   KeyInfo            `json:"fingerprint"`
-	Query         string             `json:"query"`
-	Matched       []string           `json:"matched_fingerprints"`
-	Locations     []Location         `json:"locations"`
-	NotEvaluated  LocateNotEvaluated `json:"not_evaluated"`
+	SchemaVersion  int                `json:"schema_version"`
+	Tool           ToolInfo           `json:"tool"`
+	Fingerprint    KeyInfo            `json:"fingerprint"`
+	Query          string             `json:"query"`
+	All            bool               `json:"all,omitempty"`
+	IncludeContext bool               `json:"include_context,omitempty"`
+	DurationMS     int64              `json:"duration_ms,omitempty"`
+	Matched        []string           `json:"matched_fingerprints"`
+	Locations      []Location         `json:"locations"`
+	NotEvaluated   LocateNotEvaluated `json:"not_evaluated"`
 }
 
 // LocateNotEvaluated lists what Locate could not inspect.
@@ -38,6 +46,7 @@ type LocateNotEvaluated struct {
 	UnreadableFiles    int  `json:"unreadable_files"`
 	UnreadableFolders  int  `json:"unreadable_folders"`
 	UnreadableSettings bool `json:"unreadable_settings,omitempty"`
+	IgnoredSecrets     int  `json:"ignored_secrets,omitempty"`
 }
 
 // Location is one file and 1-based line number where a fingerprinted secret
@@ -45,6 +54,7 @@ type LocateNotEvaluated struct {
 type Location struct {
 	Fingerprint string `json:"fingerprint"`
 	Type        string `json:"type"`
+	Expiry      string `json:"expiry,omitempty"`
 	Public      bool   `json:"public,omitempty"`
 	File        string `json:"file"`
 	Line        int    `json:"line"`
@@ -54,6 +64,8 @@ type Location struct {
 	MCPServer   string `json:"mcp_server,omitempty"`
 	Occurrences int    `json:"occurrences"`
 	Time        string `json:"time,omitempty"`
+	Claims      string `json:"claims,omitempty"`
+	Context     string `json:"context,omitempty"`
 }
 
 // ValidFingerprintPrefix checks that q is a hex fingerprint prefix of at
@@ -70,6 +82,54 @@ func ValidFingerprintPrefix(q string) (string, error) {
 		}
 	}
 	return q, nil
+}
+
+// ParseLocateQuery parses a --locate value: either "all" or one or more
+// comma-separated hex fingerprint prefixes.
+func ParseLocateQuery(q string) (all bool, prefixes []string, err error) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return false, nil, fmt.Errorf("expected \"all\" or a %d to 64 hex character fingerprint prefix", MinLocatePrefix)
+	}
+	if strings.EqualFold(q, "all") {
+		return true, nil, nil
+	}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(q, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return false, nil, fmt.Errorf("empty fingerprint prefix in list")
+		}
+		p, err := ValidFingerprintPrefix(part)
+		if err != nil {
+			return false, nil, err
+		}
+		if !seen[p] {
+			seen[p] = true
+			prefixes = append(prefixes, p)
+		}
+	}
+	if len(prefixes) == 0 {
+		return false, nil, fmt.Errorf("expected \"all\" or a %d to 64 hex character fingerprint prefix", MinLocatePrefix)
+	}
+	return false, prefixes, nil
+}
+
+type locateFilter struct {
+	all      bool
+	prefixes []string
+}
+
+func (f locateFilter) match(fp string) bool {
+	if f.all {
+		return true
+	}
+	for _, p := range f.prefixes {
+		if strings.HasPrefix(fp, p) {
+			return true
+		}
+	}
+	return false
 }
 
 type locKey struct {
@@ -121,16 +181,28 @@ func (m *mergedLoc) finalize() Location {
 }
 
 // Locate finds every file and 1-based line number under opts.Root (and
-// .claude/settings.local.json when opts.RepoDir is set) matching a fingerprint
-// prefix, without printing or storing any secret value.
-func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, error) {
+// .claude/settings.local.json when opts.RepoDir is set) matching query ("all"
+// or comma-separated hex fingerprint prefixes), without printing or storing
+// any secret value.
+func Locate(ctx context.Context, opts Options, query string) (*LocateReport, error) {
 	if opts.Rules == nil {
 		return nil, fmt.Errorf("locate: no rules")
 	}
-	q, err := ValidFingerprintPrefix(prefix)
+	all, prefixes, err := ParseLocateQuery(query)
 	if err != nil {
 		return nil, fmt.Errorf("locate: %w", err)
 	}
+	start := time.Now()
+	now := opts.Now
+	if now.IsZero() {
+		now = start
+	}
+	filter := locateFilter{all: all, prefixes: prefixes}
+	normalizedQuery := "all"
+	if !all {
+		normalizedQuery = strings.Join(prefixes, ",")
+	}
+
 	disc, err := transcript.Discover(opts.Root)
 	if err != nil {
 		var pe *fs.PathError
@@ -144,6 +216,7 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 		projIdx   int
 		sessionID string
 		path      string
+		size      int64
 	}
 	type lres struct {
 		projIdx  int
@@ -156,10 +229,23 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 	for pi, p := range disc.Projects {
 		for _, s := range p.Sessions {
 			for _, f := range s.Files {
-				jobs = append(jobs, ljob{projIdx: pi, sessionID: s.ID, path: f})
+				var sz int64
+				if info, err := os.Stat(f); err == nil {
+					sz = info.Size()
+				}
+				jobs = append(jobs, ljob{projIdx: pi, sessionID: s.ID, path: f, size: sz})
 			}
 		}
 	}
+	// Schedule largest transcripts first (LPT) so giant sessions don't stall
+	// the tail of the worker pool.
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].size != jobs[j].size {
+			return jobs[i].size > jobs[j].size
+		}
+		return jobs[i].path < jobs[j].path
+	})
+
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.NumCPU()
@@ -178,7 +264,7 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 			sc := opts.Rules.NewScanner()
 			pathOK := map[string]bool{}
 			for j := range jobCh {
-				locs, stats, scanErr := locateFile(j.path, j.sessionID, q, sc, opts.Key, pathOK)
+				locs, stats, scanErr := locateFile(j.path, j.sessionID, filter, opts.Context, now, sc, opts.Key, pathOK)
 				resCh <- lres{
 					projIdx:  j.projIdx,
 					cwd:      stats.Cwd,
@@ -229,9 +315,19 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 	safeRoot := clean.label(tilde(opts.Root, opts.Home))
 	byKey := map[locKey]*mergedLoc{}
 	matched := set{}
+	ignoredFPs := set{}
+	keyID := opts.Key.ID()
+	var activeIgnore *IgnoreList
+	if all && !opts.IncludeIgnored {
+		activeIgnore = opts.Ignore
+	}
 
 	mergeOne := func(rl rawLoc) {
 		l := rl.loc
+		if activeIgnore != nil && !l.Public && activeIgnore.Match(l.Fingerprint, keyID) != nil {
+			ignoredFPs.add(l.Fingerprint)
+			return
+		}
 		matched.add(l.Fingerprint)
 		k := locKey{
 			fp:        l.Fingerprint,
@@ -250,6 +346,15 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 			if cur.loc.Time == "" || (l.Time != "" && l.Time < cur.loc.Time) {
 				cur.loc.Time = l.Time
 			}
+			if cur.loc.Context == "" && l.Context != "" {
+				cur.loc.Context = l.Context
+			}
+			if cur.loc.Claims == "" && l.Claims != "" {
+				cur.loc.Claims = l.Claims
+			}
+			if cur.loc.Expiry == "" && l.Expiry != "" {
+				cur.loc.Expiry = l.Expiry
+			}
 		}
 		cur.addType(l.Type, rl.rank, l.Public)
 	}
@@ -266,17 +371,25 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 			rl.loc.File = redactProjectFilePath(rl.loc.File, opts.Root, safeRoot, p.Folder, safeFolder, opts.Home, clean)
 			rl.loc.SessionID = clean.label(rl.loc.SessionID)
 			rl.loc.MCPServer = clean.label(rl.loc.MCPServer)
+			if rl.loc.Claims != "" {
+				rl.loc.Claims = clean.label(rl.loc.Claims)
+			}
 			mergeOne(rl)
 		}
 	}
 
 	if opts.RepoDir != "" {
-		settingsLocs, unreadable := locateLocalSettings(opts, q, opts.Rules.NewScanner(), clean)
+		settingsLocs, unreadable := locateLocalSettings(opts, filter, now, opts.Rules.NewScanner(), clean)
 		notEval.UnreadableSettings = unreadable
 		for _, rl := range settingsLocs {
+			if rl.loc.Claims != "" {
+				rl.loc.Claims = clean.label(rl.loc.Claims)
+			}
 			mergeOne(rl)
 		}
 	}
+
+	notEval.IgnoredSecrets = len(ignoredFPs)
 
 	locs := make([]Location, 0, len(byKey))
 	for _, m := range byKey {
@@ -302,13 +415,16 @@ func Locate(ctx context.Context, opts Options, prefix string) (*LocateReport, er
 	})
 
 	return &LocateReport{
-		SchemaVersion: SchemaVersion,
-		Tool:          makeToolInfo(opts),
-		Fingerprint:   KeyInfo{Scheme: fingerprint.Scheme, KeyID: opts.Key.ID()},
-		Query:         q,
-		Matched:       matched.sorted(),
-		Locations:     locs,
-		NotEvaluated:  notEval,
+		SchemaVersion:  SchemaVersion,
+		Tool:           makeToolInfo(opts),
+		Fingerprint:    KeyInfo{Scheme: fingerprint.Scheme, KeyID: opts.Key.ID()},
+		Query:          normalizedQuery,
+		All:            all,
+		IncludeContext: opts.Context,
+		DurationMS:     time.Since(start).Milliseconds(),
+		Matched:        matched.sorted(),
+		Locations:      locs,
+		NotEvaluated:   notEval,
 	}, nil
 }
 
@@ -330,12 +446,12 @@ func redactProjectFilePath(filePath, root, safeRoot, folder, safeFolder, home st
 	return clean.label(tilde(filePath, home))
 }
 
-func locateFile(filePath, sessionID, prefix string, sc *rules.Scanner, key fingerprint.Key, pathOK map[string]bool) ([]rawLoc, transcript.FileStats, error) {
+func locateFile(filePath, sessionID string, filter locateFilter, includeCtx bool, now time.Time, sc *rules.Scanner, key fingerprint.Key, pathOK map[string]bool) ([]rawLoc, transcript.FileStats, error) {
 	var out []rawLoc
 	stats, err := transcript.ScanFile(filePath, func(u transcript.Unit) {
 		ms := sc.Find(u.Text, u.FilePath)
 		forEachGroupedMatch(ms, u.Text, key, func(fp string, p rules.Match, _ []rules.Match) {
-			if !strings.HasPrefix(fp, prefix) {
+			if !filter.match(fp) {
 				return
 			}
 			loc := Location{
@@ -348,6 +464,15 @@ func locateFile(filePath, sessionID, prefix string, sc *rules.Scanner, key finge
 				Source:      string(u.Source),
 				MCPServer:   u.MCPServer,
 				Occurrences: 1,
+			}
+			if p.JWT != nil {
+				loc.Expiry = jwtExpiry(p.JWT.Parsed, p.JWT.Exp, now)
+				if includeCtx {
+					loc.Claims = rules.SafeJWTClaims(u.Text[p.Start:p.End], now)
+				}
+			}
+			if includeCtx {
+				loc.Context = extractRedactedContext(u.Text, p.Start, p.End, sc)
 			}
 			if u.FilePath != "" {
 				ok, known := pathOK[u.FilePath]
@@ -366,4 +491,130 @@ func locateFile(filePath, sessionID, prefix string, sc *rules.Scanner, key finge
 		})
 	})
 	return out, stats, err
+}
+
+// extractRedactedContext returns a short single-line snippet around
+// text[start:end] with the target match and every other rule-matched secret
+// (including any partially-clipped secret overlapping the window edge)
+// replaced by "[REDACTED]".
+func extractRedactedContext(text string, start, end int, sc *rules.Scanner) string {
+	if start < 0 || end < start || end > len(text) {
+		return ""
+	}
+	const margin = 48
+	const scanPad = 256
+
+	// Restrict to the single line holding the match.
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	lineEnd := len(text)
+	if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+		lineEnd = end + nl
+	}
+	// Trim trailing \r on CRLF lines.
+	if lineEnd > lineStart && text[lineEnd-1] == '\r' {
+		lineEnd--
+	}
+
+	winStart := start - margin
+	if winStart < lineStart {
+		winStart = lineStart
+	}
+	for winStart < start && !utf8.RuneStart(text[winStart]) {
+		winStart++
+	}
+	winEnd := end + margin
+	if winEnd > lineEnd {
+		winEnd = lineEnd
+	}
+	for winEnd > end && winEnd < len(text) && !utf8.RuneStart(text[winEnd]) {
+		winEnd--
+	}
+
+	// Scan a wider slice on the same line so a secret partially clipped at
+	// winStart or winEnd is still recognised and redacted completely.
+	scanStart := winStart - scanPad
+	if scanStart < lineStart {
+		scanStart = lineStart
+	}
+	scanEnd := winEnd + scanPad
+	if scanEnd > lineEnd {
+		scanEnd = lineEnd
+	}
+	wide := text[scanStart:scanEnd]
+
+	rawSpans := [][2]int{{start - scanStart, end - scanStart}}
+	for _, m := range sc.Find(wide, "") {
+		rawSpans = append(rawSpans, [2]int{m.Start, m.End})
+	}
+	if alt := replacePathDelims(wide); alt != wide {
+		for _, m := range sc.Find(alt, "") {
+			rawSpans = append(rawSpans, [2]int{m.Start, m.End})
+		}
+	}
+
+	winOff := winStart - scanStart
+	winLen := winEnd - winStart
+	var spans [][2]int
+	for _, sp := range rawSpans {
+		s, e := sp[0]-winOff, sp[1]-winOff
+		if e <= 0 || s >= winLen {
+			continue
+		}
+		if s < 0 {
+			s = 0
+		}
+		if e > winLen {
+			e = winLen
+		}
+		spans = append(spans, [2]int{s, e})
+	}
+
+	snippet := cutWith(text[winStart:winEnd], spans, "[REDACTED]")
+	snippet = collapseSnippetWhitespace(snippet)
+	if winStart > lineStart {
+		snippet = "…" + snippet
+	}
+	if winEnd < lineEnd {
+		snippet += "…"
+	}
+	return snippet
+}
+
+func cutWith(s string, spans [][2]int, repl string) string {
+	if len(spans) == 0 {
+		return s
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	var b strings.Builder
+	at := 0
+	for i, sp := range spans {
+		if i == 0 || sp[0] > at {
+			b.WriteString(s[at:sp[0]])
+			b.WriteString(repl)
+		}
+		if sp[1] > at {
+			at = sp[1]
+		}
+	}
+	b.WriteString(s[at:])
+	return b.String()
+}
+
+func collapseSnippetWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f || c == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteByte(c)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
 }

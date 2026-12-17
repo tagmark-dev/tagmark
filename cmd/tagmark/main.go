@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/tagmark-dev/tagmark/internal/fingerprint"
@@ -32,9 +33,12 @@ import (
 var version = "0.1.0-dev"
 
 const usage = `Usage:
-  tagmark scan [--path DIR] [--repo DIR] [--locate FINGERPRINT] [--json]
+  tagmark scan [--path DIR] [--repo DIR] [--locate all|FP[,FP...]] [--context]
+               [--include-ignored] [--verbose] [--json]
                                          report secrets that entered Claude Code sessions
                                          and local .claude/settings.local.json
+  tagmark ignore [FP...] [--reason TEXT] [--remove] [--json]
+                                         manage the auditable local ignore list (hashes only)
   tagmark init [--repo DIR] [--api-url URL]
                                          add Tagmark's canary hooks to a repo (hosted beta;
                                          API key: TAGMARK_API_KEY)
@@ -43,6 +47,7 @@ const usage = `Usage:
 
 scan reads the transcripts on this machine (and .claude/settings.local.json in the
 current repo) and works offline. It never prints, stores or sends a secret value.
+Use --locate all --context to audit every finding with redacted surrounding lines.
 
 init and send connect to the Tagmark hosted beta (https://tagmark.dev) to plant
 per-session canaries and alert when context escapes. Hooks do local work only;
@@ -63,6 +68,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "scan":
 		return runScan(ctx, args[1:], stdout, stderr)
+	case "ignore":
+		return runIgnore(args[1:], stdout, stderr)
 	case "init":
 		return runInit(ctx, args[1:], stdout, stderr)
 	case "send":
@@ -81,7 +88,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "version", "--version":
-		fmt.Fprintf(stdout, "tagmark %s (rules: gitleaks %s without generic-api-key)\n", version, rules.UpstreamVersion)
+		fmt.Fprintf(stdout, "tagmark %s (rules: gitleaks %s + tagmark)\n", version, rules.UpstreamVersion)
 		return 0
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
@@ -104,7 +111,10 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("path", "", "transcripts folder (default ~/.claude/projects)")
 	repoDir := fs.String("repo", ".", "repository to check for .claude/settings.local.json (empty to skip)")
-	locate := fs.String("locate", "", "show transcript file and line for a fingerprint prefix (never prints secret values)")
+	locate := fs.String("locate", "", "show file and line for \"all\" or comma-separated fingerprint prefixes")
+	withContext := fs.Bool("context", false, "include redacted single-line context and safe JWT claims with --locate")
+	includeIgnored := fs.Bool("include-ignored", false, "include fingerprints listed in ignore.toml")
+	verbose := fs.Bool("verbose", false, "include detailed parser counts in the scan header")
 	asJSON := fs.Bool("json", false, "print the report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -113,8 +123,12 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "tagmark scan: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
+	if *withContext && *locate == "" {
+		fmt.Fprintf(stderr, "tagmark scan: --context requires --locate (try: tagmark scan --locate all --context)\n")
+		return 2
+	}
 	if *locate != "" {
-		if _, err := scan.ValidFingerprintPrefix(*locate); err != nil {
+		if _, _, err := scan.ParseLocateQuery(*locate); err != nil {
 			fmt.Fprintf(stderr, "tagmark scan: --locate: %v\n", err)
 			return 2
 		}
@@ -151,7 +165,24 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	opts := scan.Options{Root: *root, RepoDir: *repoDir, Key: key, Rules: set, Version: version, Home: home}
+	var ignoreList *scan.IgnoreList
+	if !*includeIgnored {
+		ignoreList, err = scan.LoadIgnoreList(dir)
+		if err != nil {
+			return fail(err)
+		}
+	}
+	opts := scan.Options{
+		Root:           *root,
+		RepoDir:        *repoDir,
+		Key:            key,
+		Rules:          set,
+		Version:        version,
+		Home:           home,
+		Context:        *withContext,
+		Ignore:         ignoreList,
+		IncludeIgnored: *includeIgnored,
+	}
 	if *locate != "" {
 		locRep, err := scan.Locate(ctx, opts, *locate)
 		if err != nil {
@@ -182,12 +213,133 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *asJSON {
 		err = report.JSON(stdout, rep)
 	} else {
-		err = report.Text(stdout, rep)
+		err = report.TextWithOptions(stdout, rep, report.TextOptions{Verbose: *verbose})
 	}
 	if err != nil {
 		return fail(err)
 	}
 	return 0
+}
+
+func runIgnore(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tagmark ignore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	reason := fs.String("reason", "", "audit note explaining why this fingerprint is ignored (never paste a secret)")
+	remove := fs.Bool("remove", false, "remove the listed fingerprint(s) from the ignore list")
+	asJSON := fs.Bool("json", false, "print the ignore list as JSON")
+	// Allow flags after positional fingerprints (e.g. "tagmark ignore abc123 --reason test").
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"reason": true, "-reason": true, "--reason": true})); err != nil {
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "tagmark ignore: %v\n", err)
+		return 1
+	}
+
+	dir, err := fingerprint.DefaultDir()
+	if err != nil {
+		return fail(err)
+	}
+	list, err := scan.LoadIgnoreList(dir)
+	if err != nil {
+		return fail(err)
+	}
+	ignorePath := scan.IgnorePath(dir)
+	displayPath := ignorePath
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(ignorePath, home+string(filepath.Separator)) {
+		displayPath = "~" + ignorePath[len(home):]
+	}
+
+	// Collect positional fingerprint args (also accepting comma-separated tokens).
+	var prefixes []string
+	for _, arg := range fs.Args() {
+		for _, part := range strings.Split(arg, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				prefixes = append(prefixes, p)
+			}
+		}
+	}
+
+	if len(prefixes) == 0 {
+		if *remove {
+			fmt.Fprintln(stderr, "tagmark ignore: --remove requires at least one fingerprint")
+			return 2
+		}
+		if *asJSON {
+			if err := report.IgnoreJSON(stdout, list, displayPath); err != nil {
+				return fail(err)
+			}
+		} else {
+			if err := report.IgnoreText(stdout, list, displayPath); err != nil {
+				return fail(err)
+			}
+		}
+		return 0
+	}
+
+	if *remove {
+		removed, err := list.Remove(prefixes)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark ignore: %v\n", err)
+			return 2
+		}
+		if len(removed) == 0 {
+			fmt.Fprintf(stdout, "No matching entries found in %s.\n", displayPath)
+			return 0
+		}
+		if err := scan.SaveIgnoreList(dir, list); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(stdout, "Removed %d ignored fingerprint(s) from %s.\n", len(removed), displayPath)
+		return 0
+	}
+
+	set, err := rules.Default()
+	if err != nil {
+		return fail(err)
+	}
+	if err := scan.ValidateIgnoreReason(*reason, set); err != nil {
+		fmt.Fprintf(stderr, "tagmark ignore: %v\n", err)
+		return 2
+	}
+	key, err := fingerprint.LoadOrCreate(dir)
+	if err != nil {
+		return fail(err)
+	}
+	added, updated, err := list.Add(key.ID(), prefixes, *reason, time.Now())
+	if err != nil {
+		fmt.Fprintf(stderr, "tagmark ignore: %v\n", err)
+		return 2
+	}
+	if err := scan.SaveIgnoreList(dir, list); err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "Saved %d new, %d updated entry(s) in %s (key %s).\n", added, updated, displayPath, key.ID())
+	return 0
+}
+
+// reorderFlags moves flag tokens before positional arguments so users can type
+// either `tagmark ignore --reason "..." <fp>` or `tagmark ignore <fp> --reason "..."`.
+func reorderFlags(args []string, takesValue map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(a, "=") && takesValue[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) int {

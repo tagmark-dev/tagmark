@@ -187,9 +187,8 @@ func scanLocalSettings(opts Options, now time.Time, clean *redactor) *SettingsRe
 }
 
 // locateLocalSettings returns any locations in .claude/settings.local.json
-// matching the fingerprint prefix, plus whether the file existed but could not
-// be read.
-func locateLocalSettings(opts Options, prefix string, sc *rules.Scanner, clean *redactor) ([]rawLoc, bool) {
+// matching filter, plus whether the file existed but could not be read.
+func locateLocalSettings(opts Options, filter locateFilter, now time.Time, sc *rules.Scanner, clean *redactor) ([]rawLoc, bool) {
 	found := findLocalSettings(opts.RepoDir)
 	if found == nil {
 		return nil, false
@@ -208,20 +207,30 @@ func locateLocalSettings(opts Options, prefix string, sc *rules.Scanner, clean *
 	safeFile := clean.label(tilde(found.path, opts.Home))
 	var out []rawLoc
 	scanSettingsEntries(strs, sc, opts.Key, func(fp string, p rules.Match, _ []rules.Match, entry settingsString) {
-		if !strings.HasPrefix(fp, prefix) {
+		if !filter.match(fp) {
 			return
 		}
+		loc := Location{
+			Fingerprint: fp,
+			Type:        p.Type,
+			Public:      p.Public,
+			File:        safeFile,
+			Line:        entry.line,
+			Source:      "settings_local",
+			FilePath:    clean.label(entry.keyPath),
+			Occurrences: 1,
+		}
+		if p.JWT != nil {
+			loc.Expiry = jwtExpiry(p.JWT.Parsed, p.JWT.Exp, now)
+			if opts.Context {
+				loc.Claims = rules.SafeJWTClaims(entry.text[p.Start:p.End], now)
+			}
+		}
+		if opts.Context {
+			loc.Context = extractRedactedContext(entry.text, p.Start, p.End, sc)
+		}
 		out = append(out, rawLoc{
-			loc: Location{
-				Fingerprint: fp,
-				Type:        p.Type,
-				Public:      p.Public,
-				File:        safeFile,
-				Line:        entry.line,
-				Source:      "settings_local",
-				FilePath:    clean.label(entry.keyPath),
-				Occurrences: 1,
-			},
+			loc:  loc,
 			rank: typeRank(p),
 		})
 	})

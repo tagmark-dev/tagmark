@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"time"
 )
 
 type publicConfig struct {
@@ -44,7 +45,64 @@ type JWTInfo struct {
 type jwtClaims struct {
 	Iss  string  `json:"iss"`
 	Role string  `json:"role"`
+	Aud  any     `json:"aud"`
 	Exp  float64 `json:"exp"`
+}
+
+// SafeJWTClaims returns a short human-readable summary of allowlisted
+// structural claims (iss, role, aud, exp) from a JWT payload for local triage.
+// It never includes sub, email, name, ref, or arbitrary custom claims.
+func SafeJWTClaims(token string, now time.Time) string {
+	info, c := parseJWT(token)
+	if !info.Parsed {
+		return ""
+	}
+	trunc := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) > 48 {
+			return s[:45] + "..."
+		}
+		return s
+	}
+	var parts []string
+	if s := trunc(c.Iss); s != "" {
+		parts = append(parts, "iss="+s)
+	}
+	if s := trunc(c.Role); s != "" {
+		parts = append(parts, "role="+s)
+	}
+	switch a := c.Aud.(type) {
+	case string:
+		if s := trunc(a); s != "" {
+			parts = append(parts, "aud="+s)
+		}
+	case []any:
+		var vals []string
+		for _, item := range a {
+			if s, ok := item.(string); ok {
+				if t := trunc(s); t != "" {
+					vals = append(vals, t)
+					if len(vals) == 2 {
+						break
+					}
+				}
+			}
+		}
+		if len(vals) > 0 {
+			parts = append(parts, "aud="+strings.Join(vals, ","))
+		}
+	}
+	if info.Exp == 0 {
+		parts = append(parts, "exp=none")
+	} else {
+		expTime := time.Unix(info.Exp, 0).UTC()
+		label := "exp=" + expTime.Format("2006-01-02")
+		if !now.IsZero() && expTime.Before(now) {
+			label += " (expired)"
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, " · ")
 }
 
 func parseJWT(token string) (JWTInfo, jwtClaims) {

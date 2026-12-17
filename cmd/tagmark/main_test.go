@@ -105,6 +105,8 @@ func TestBinaryLeaksNoSecretValues(t *testing.T) {
 		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--json"},
 		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", linearFP},
 		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", linearFP, "--json"},
+		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", "all", "--context"},
+		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", "all", "--context", "--json"},
 	} {
 		cmd := exec.Command(bin, args...)
 		cmd.Env = env
@@ -175,11 +177,119 @@ func TestExitCodes(t *testing.T) {
 	if code := run(ctx, []string{"scan", "--locate", "bad"}, &out, &errOut); code != 2 {
 		t.Errorf("invalid --locate exited %d, want 2", code)
 	}
+	if code := run(ctx, []string{"scan", "--context"}, &out, &errOut); code != 2 {
+		t.Errorf("--context without --locate exited %d, want 2", code)
+	}
 	if code := run(ctx, []string{"scan", "--nope"}, &out, &errOut); code != 2 {
 		t.Errorf("bad flag exited %d, want 2", code)
 	}
+	if code := run(ctx, []string{"version"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "(rules: gitleaks ") || strings.Contains(out.String(), "without generic-api-key") {
+		t.Errorf("version output: code=%d out=%q", code, out.String())
+	}
 	if code := run(ctx, nil, &out, &errOut); code != 2 {
 		t.Errorf("no command exited %d, want 2", code)
+	}
+}
+
+func TestIgnoreCommandEndToEnd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TAGMARK_HOME", home)
+	ctx := context.Background()
+	secrets := testutil.Secrets(t)
+
+	// Run initial scan to obtain linear's fingerprint under this temp home's key.
+	var out, errOut bytes.Buffer
+	if code := run(ctx, []string{"scan", "--path", testutil.Projects(), "--repo", "", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("initial scan exited %d: %s", code, errOut.String())
+	}
+	var doc struct {
+		Summary struct {
+			UniqueSecrets int `json:"unique_secrets"`
+		} `json:"summary"`
+		Repos []struct {
+			NearMisses []struct {
+				Fingerprint string `json:"fingerprint"`
+				Type        string `json:"type"`
+			} `json:"near_misses"`
+		} `json:"repos"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var linFP string
+	for _, r := range doc.Repos {
+		for _, nm := range r.NearMisses {
+			if nm.Type == "linear-api-key" {
+				linFP = nm.Fingerprint[:8]
+			}
+		}
+	}
+	if linFP == "" || doc.Summary.UniqueSecrets != 11 {
+		t.Fatalf("unexpected initial scan: unique=%d linFP=%q", doc.Summary.UniqueSecrets, linFP)
+	}
+
+	// Refuse a reason that contains a credential.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"ignore", linFP, "--reason", "pasted " + secrets["github_typed"].Value}, &out, &errOut); code != 2 {
+		t.Errorf("ignore with secret in reason exited %d, want 2: %s", code, errOut.String())
+	}
+
+	// Add ignore with flags AFTER positional fingerprint.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"ignore", linFP, "--reason", "synthetic unit test fixture"}, &out, &errOut); code != 0 {
+		t.Fatalf("ignore add exited %d: %s", code, errOut.String())
+	}
+
+	// List ignore entries (text + JSON).
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"ignore"}, &out, &errOut); code != 0 {
+		t.Fatalf("ignore list exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), linFP) || !strings.Contains(out.String(), "synthetic unit test fixture") {
+		t.Errorf("ignore list missing entry:\n%s", out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"ignore", "--json"}, &out, &errOut); code != 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("ignore --json failed: code=%d err=%s out=%s", code, errOut.String(), out.String())
+	}
+
+	// Scan now reports 10 unique secrets and notes 1 ignored fingerprint.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"scan", "--path", testutil.Projects(), "--repo", ""}, &out, &errOut); code != 0 {
+		t.Fatalf("scan with ignore exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "10 unique secrets") || !strings.Contains(out.String(), "1 ignored fingerprint") {
+		t.Errorf("scan text output did not reflect ignored fingerprint:\n%s", out.String())
+	}
+
+	// --include-ignored restores all 11 secrets.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"scan", "--path", testutil.Projects(), "--repo", "", "--include-ignored"}, &out, &errOut); code != 0 {
+		t.Fatalf("scan --include-ignored exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "11 unique secrets") {
+		t.Errorf("scan --include-ignored did not restore full count:\n%s", out.String())
+	}
+
+	// Remove the ignored entry and verify count returns to 11.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"ignore", "--remove", linFP}, &out, &errOut); code != 0 {
+		t.Fatalf("ignore --remove exited %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"scan", "--path", testutil.Projects(), "--repo", ""}, &out, &errOut); code != 0 {
+		t.Fatalf("scan after remove exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "11 unique secrets") {
+		t.Errorf("scan after remove did not restore 11 secrets:\n%s", out.String())
 	}
 }
 

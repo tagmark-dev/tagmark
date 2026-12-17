@@ -1,7 +1,7 @@
 // Package report renders a scan report for the terminal and as JSON.
 //
-// Renderers receive metadata only (scan.Report has no field that can hold a
-// secret), so nothing here can print one.
+// Renderers receive metadata only (and optional secret-redacted context
+// snippets during --locate --context), so nothing here can print a secret.
 package report
 
 import (
@@ -11,7 +11,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/tagmark-dev/tagmark/internal/scan"
 )
@@ -24,11 +23,33 @@ func JSON(w io.Writer, r *scan.Report) error {
 	return enc.Encode(r)
 }
 
+func comma(n int) string {
+	s := fmt.Sprintf("%d", n)
+	if n < 0 {
+		return "-" + comma(-n)
+	}
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
 func plural(n int, one, many string) string {
 	if n == 1 {
-		return fmt.Sprintf("%d %s", n, one)
+		return fmt.Sprintf("%s %s", comma(n), one)
 	}
-	return fmt.Sprintf("%d %s", n, many)
+	return fmt.Sprintf("%s %s", comma(n), many)
 }
 
 var sourceLabel = map[string]string{
@@ -111,59 +132,131 @@ func short(fp string) string {
 	return fp
 }
 
-func row(tw *tabwriter.Writer, f scan.Finding) {
-	seen := ""
-	if f.LastSeen != "" {
-		seen = "last seen " + f.LastSeen
+// writeTable writes aligned rows with two-space column gaps and optional
+// per-column stylers, computing widths on plain text so ANSI codes never
+// disturb alignment.
+func writeTable(b *strings.Builder, rows [][]string, colStyles []func(string) string) {
+	if len(rows) == 0 {
+		return
 	}
-	fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", short(f.Fingerprint), formatType(f.Type, f.Expiry), sources(f), plural(f.Sessions, "session", "sessions"), seen)
+	cols := len(rows[0])
+	widths := make([]int, cols)
+	for _, r := range rows {
+		for i, cell := range r {
+			if n := len([]rune(cell)); n > widths[i] {
+				widths[i] = n
+			}
+		}
+	}
+	for _, r := range rows {
+		b.WriteString("  ")
+		// Trim trailing empty cells so lines don't end with dangling spaces.
+		last := len(r) - 1
+		for last > 0 && r[last] == "" {
+			last--
+		}
+		for i := 0; i <= last; i++ {
+			cell := r[i]
+			styled := cell
+			if i < len(colStyles) && colStyles[i] != nil {
+				styled = colStyles[i](cell)
+			}
+			b.WriteString(styled)
+			if i < last {
+				pad := widths[i] - len([]rune(cell)) + 2
+				b.WriteString(strings.Repeat(" ", pad))
+			}
+		}
+		b.WriteByte('\n')
+	}
 }
 
-// Text writes the terminal report.
+// TextOptions controls optional details in TextWithOptions.
+type TextOptions struct {
+	// Verbose prints detailed parser telemetry (typed/tool-call/tool-result
+	// counts and unanswered tool breakdowns).
+	Verbose bool
+}
+
+// Text writes the terminal report using default (concise) options.
 func Text(w io.Writer, r *scan.Report) error {
+	return TextWithOptions(w, r, TextOptions{})
+}
+
+// TextWithOptions writes the terminal report.
+func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
+	st := newStyler(w)
 	var b strings.Builder
 	s, sum, ne := r.Scanned, r.Summary, r.NotEvaluated
 
-	b.WriteString("Tagmark scan · Claude Code transcripts · offline, nothing left this machine\n")
-	fmt.Fprintf(&b, "%s in %s", plural(s.Sessions, "session", "sessions"), plural(s.Repos, "repo", "repos"))
+	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark scan"), st.dim("· Claude Code transcripts · offline, nothing left this machine"))
+	metaLine := fmt.Sprintf("%s in %s", plural(s.Sessions, "session", "sessions"), plural(s.Repos, "repo", "repos"))
 	if s.First != nil && s.Last != nil {
-		fmt.Fprintf(&b, " · %s to %s", s.First.UTC().Format("2006-01-02"), s.Last.UTC().Format("2006-01-02"))
+		metaLine += fmt.Sprintf(" · %s to %s", s.First.UTC().Format("2006-01-02"), s.Last.UTC().Format("2006-01-02"))
 	}
-	fmt.Fprintf(&b, " · %.1fs\n", float64(s.DurationMS)/1000)
-	tu := s.TextUnits
-	fmt.Fprintf(&b, "Text scanned: %d typed, %s, %s (%d file read, %d shell, %d MCP pieces; %d results with no matching call)\n",
-		tu["typed"], plural(s.ToolCalls, "tool call", "tool calls"), plural(s.ToolResults, "tool result", "tool results"),
-		tu["file_read"], tu["shell_output"], tu["mcp_result"], s.ToolResultsUnattributed)
-	if line := unanswered(s.ToolCallsWithoutResult); line != "" {
-		b.WriteString(line)
+	metaLine += fmt.Sprintf(" · %.1fs", float64(s.DurationMS)/1000)
+	b.WriteString(st.dim(metaLine) + "\n")
+
+	if opts.Verbose {
+		tu := s.TextUnits
+		scannedLine := fmt.Sprintf("Text scanned: %s typed, %s, %s (%s file read, %s shell, %s MCP pieces; %s results with no matching call)",
+			comma(tu["typed"]), plural(s.ToolCalls, "tool call", "tool calls"), plural(s.ToolResults, "tool result", "tool results"),
+			comma(tu["file_read"]), comma(tu["shell_output"]), comma(tu["mcp_result"]), comma(s.ToolResultsUnattributed))
+		b.WriteString(st.dim(scannedLine) + "\n")
+		if line := unanswered(s.ToolCallsWithoutResult); line != "" {
+			b.WriteString(st.dim(strings.TrimSuffix(line, "\n")) + "\n")
+		}
 	}
-	fmt.Fprintf(&b, "Not evaluated: %s, %s, %s, %s, sessions already deleted by transcript retention, other machines\n",
-		plural(ne.UnparseableLines, "unparseable line", "unparseable lines"),
-		plural(ne.UnreadableFiles+ne.UnreadableFolders, "unreadable file or folder", "unreadable files or folders"),
-		plural(ne.SessionsWithoutText, "session with no recognised text", "sessions with no recognised text"),
-		plural(ne.SessionsMissingToolResults, "session with tool calls but no tool results", "sessions with tool calls but no tool results"))
+
+	var notEvalParts []string
+	if opts.Verbose || ne.UnparseableLines > 0 {
+		notEvalParts = append(notEvalParts, plural(ne.UnparseableLines, "unparseable line", "unparseable lines"))
+	}
+	if opts.Verbose || ne.UnreadableFiles+ne.UnreadableFolders > 0 {
+		notEvalParts = append(notEvalParts, plural(ne.UnreadableFiles+ne.UnreadableFolders, "unreadable file or folder", "unreadable files or folders"))
+	}
+	if opts.Verbose || ne.SessionsWithoutText > 0 {
+		notEvalParts = append(notEvalParts, plural(ne.SessionsWithoutText, "session with no recognised text", "sessions with no recognised text"))
+	}
+	if opts.Verbose || ne.SessionsMissingToolResults > 0 {
+		notEvalParts = append(notEvalParts, plural(ne.SessionsMissingToolResults, "session with tool calls but no tool results", "sessions with tool calls but no tool results"))
+	}
+	if ne.IgnoredSecrets > 0 {
+		notEvalParts = append(notEvalParts, plural(ne.IgnoredSecrets, "ignored fingerprint", "ignored fingerprints"))
+	}
+	notEvalParts = append(notEvalParts, "sessions deleted by retention", "other machines")
+	b.WriteString(st.dim("Not evaluated: "+wrapWords(strings.Join(notEvalParts, ", "), 80, "  ")) + "\n")
+
 	if s.Sessions > 0 && 2*(ne.SessionsWithoutText+ne.SessionsMissingToolResults) > s.Sessions {
-		b.WriteString("Warning: no typed input, tool call or tool result was recognised in most sessions. The transcript format\n" +
+		b.WriteString(st.redBold("Warning:") + " no typed input, tool call or tool result was recognised in most sessions. The transcript format\n" +
 			"may have changed; treat this report as not evaluated.\n")
 	}
 	b.WriteString("\n")
 
 	if sum.UniqueSecrets == 0 {
-		fmt.Fprintf(&b, "No near misses found in %s evaluated.\n", plural(sum.SessionsEvaluated, "session", "sessions"))
-		b.WriteString("That covers only what was evaluated, with provider-specific rules. It does not show that nothing was exposed.\n")
+		fmt.Fprintf(&b, "%s\n", st.bold(fmt.Sprintf("No near misses found in %s evaluated.", plural(sum.SessionsEvaluated, "session", "sessions"))))
+		b.WriteString(st.dim("That covers only what was evaluated, with provider-specific rules. It does not show that nothing was exposed.") + "\n")
 	} else {
 		pct := 0.0
 		if sum.SessionsTotal > 0 {
 			pct = 100 * float64(sum.SessionsAffected) / float64(sum.SessionsTotal)
 		}
-		fmt.Fprintf(&b, "%s in %d of %s (%.1f%%) · %s deduplicated · liveness not checked\n",
-			plural(sum.UniqueSecrets, "unique secret", "unique secrets"), sum.SessionsAffected,
-			plural(sum.SessionsTotal, "session", "sessions"), pct, plural(sum.Occurrences, "match", "matches"))
+		fmt.Fprintf(&b, "%s in %s of %s (%.1f%%) %s\n",
+			st.amberBold(plural(sum.UniqueSecrets, "unique secret", "unique secrets")),
+			comma(sum.SessionsAffected),
+			plural(sum.SessionsTotal, "session", "sessions"),
+			pct,
+			st.dim(fmt.Sprintf("· %s deduplicated · liveness not checked", plural(sum.Occurrences, "match", "matches"))))
 	}
 	if sum.PublicByDesign > 0 {
-		fmt.Fprintf(&b, "%s (not counted)\n", plural(sum.PublicByDesign, "public-by-design key", "public-by-design keys"))
+		b.WriteString(st.dim(fmt.Sprintf("%s (not counted)", plural(sum.PublicByDesign, "public-by-design key", "public-by-design keys"))) + "\n")
+	}
+	if sum.Ignored > 0 {
+		b.WriteString(st.dim(fmt.Sprintf("%s matched (run 'tagmark ignore' to audit, or '--include-ignored' to show)",
+			plural(sum.Ignored, "ignored fingerprint", "ignored fingerprints"))) + "\n")
 	}
 
+	findingStyles := []func(string) string{st.amber, st.bold, nil, st.dim, st.dim}
 	quiet, quietSessions := 0, 0
 	for _, repo := range r.Repos {
 		if len(repo.NearMisses) == 0 {
@@ -171,72 +264,91 @@ func Text(w io.Writer, r *scan.Report) error {
 			quietSessions += repo.SessionsTotal
 			continue
 		}
-		fmt.Fprintf(&b, "\nrepo: %s    %s · %d of %s\n", sanitizeText(repo.Name), plural(len(repo.NearMisses), "secret", "secrets"),
-			repo.SessionsAffected, plural(repo.SessionsTotal, "session", "sessions"))
-		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		fmt.Fprintf(&b, "\n%s    %s %s\n",
+			st.bold("repo: "+sanitizeText(repo.Name)),
+			st.amberBold(plural(len(repo.NearMisses), "secret", "secrets")),
+			st.dim(fmt.Sprintf("· %s of %s", comma(repo.SessionsAffected), plural(repo.SessionsTotal, "session", "sessions"))))
+		rows := make([][]string, 0, len(repo.NearMisses))
 		for _, f := range repo.NearMisses {
-			row(tw, f)
+			seen := ""
+			if f.LastSeen != "" {
+				seen = "last seen " + f.LastSeen
+			}
+			rows = append(rows, []string{
+				short(f.Fingerprint),
+				formatType(f.Type, f.Expiry),
+				sources(f),
+				plural(f.Sessions, "session", "sessions"),
+				seen,
+			})
 		}
-		tw.Flush()
+		writeTable(&b, rows, findingStyles)
 		if repo.Fix != nil {
-			fmt.Fprintf(&b, "  Fix: %s\n", repo.Fix.Text)
+			fmt.Fprintf(&b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(repo.Fix.Text, 84, "       "))
 		}
 	}
 	if quiet > 0 && sum.UniqueSecrets > 0 {
-		fmt.Fprintf(&b, "\n%s with no near misses found (%s evaluated)\n", plural(quiet, "repo", "repos"),
-			plural(quietSessions, "session", "sessions"))
+		fmt.Fprintf(&b, "\n%s\n", st.dim(fmt.Sprintf("%s with no near misses found (%s evaluated)",
+			plural(quiet, "repo", "repos"), plural(quietSessions, "session", "sessions"))))
 	}
 
 	if sum.PublicByDesign > 0 {
-		b.WriteString("\nPublic by design (not near misses)\n")
-		tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		b.WriteString("\n" + st.bold("Public by design (not near misses)") + "\n")
+		var pubRows [][]string
 		for _, repo := range r.Repos {
 			for _, f := range repo.PublicByDesign {
-				fmt.Fprintf(tw, "  %s\t%s\trepo: %s\n", short(f.Fingerprint), f.Type, sanitizeText(repo.Name))
+				pubRows = append(pubRows, []string{short(f.Fingerprint), f.Type, "repo: " + sanitizeText(repo.Name)})
 			}
 		}
-		tw.Flush()
+		writeTable(&b, pubRows, []func(string) string{st.dim, nil, st.dim})
 	}
+
 	hasLocateTargets := sum.UniqueSecrets > 0 || sum.PublicByDesign > 0
 	if ls := r.LocalSettings; ls != nil {
 		if len(ls.NearMisses) > 0 || len(ls.PublicByDesign) > 0 {
 			hasLocateTargets = true
 		}
-		writeLocalSettings(&b, ls)
+		writeLocalSettings(&b, ls, st)
 	}
 	if hasLocateTargets {
-		b.WriteString("\nRun 'tagmark scan --locate <fingerprint>' to see file and line without printing the secret.\n")
+		fmt.Fprintf(&b, "\n%s Run %s (or %s) to inspect redacted context without printing secret values.\n",
+			st.cyanBold("Tip:"),
+			st.cyan("tagmark scan --locate <fingerprint> --context"),
+			st.cyan("--locate all --context"))
 	}
-	fmt.Fprintf(&b, "\nFingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.\n", r.Fingerprint.KeyID)
+	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
 
 	_, err := io.WriteString(w, b.String())
 	return err
 }
 
-func writeLocalSettings(b *strings.Builder, ls *scan.SettingsReport) {
+func writeLocalSettings(b *strings.Builder, ls *scan.SettingsReport, st styler) {
 	safePath := sanitizeText(ls.Path)
 	gitNote := ""
 	switch ls.GitStatus {
 	case "tracked":
-		gitNote = " · git: tracked (exposed if pushed)"
+		gitNote = " " + st.redBold("· git: tracked (exposed if pushed)")
 	case "untracked":
-		gitNote = " · git: untracked"
+		gitNote = " " + st.dim("· git: untracked")
 	case "unknown":
-		gitNote = " · git: tracking status not evaluated"
+		gitNote = " " + st.amber("· git: tracking status not evaluated")
 	}
 	if ls.Unreadable {
-		fmt.Fprintf(b, "\nLocal Claude settings (%s)%s\n  Not evaluated: file could not be read.\n", safePath, gitNote)
+		fmt.Fprintf(b, "\n%s%s\n  %s\n", st.bold("Local Claude settings ("+safePath+")"), gitNote, st.dim("Not evaluated: file could not be read."))
 		return
 	}
 	if len(ls.NearMisses) == 0 && len(ls.PublicByDesign) == 0 && !ls.Unparseable && ls.GitStatus != "tracked" && ls.GitStatus != "unknown" {
 		return
 	}
 	if len(ls.NearMisses) > 0 {
-		fmt.Fprintf(b, "\nLocal Claude settings (%s)    %s%s\n", safePath, plural(len(ls.NearMisses), "secret", "secrets"), gitNote)
+		fmt.Fprintf(b, "\n%s    %s%s\n",
+			st.bold("Local Claude settings ("+safePath+")"),
+			st.amberBold(plural(len(ls.NearMisses), "secret", "secrets")),
+			gitNote)
 		if ls.Unparseable {
-			b.WriteString("  Note: file is not valid JSON; scanned raw lines.\n")
+			b.WriteString("  " + st.amber("Note: file is not valid JSON; scanned raw lines.") + "\n")
 		}
-		tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
+		rows := make([][]string, 0, len(ls.NearMisses))
 		for _, f := range ls.NearMisses {
 			cleanKeys := make([]string, 0, 2)
 			for i, k := range f.Keys {
@@ -246,30 +358,38 @@ func writeLocalSettings(b *strings.Builder, ls *scan.SettingsReport) {
 				}
 				cleanKeys = append(cleanKeys, sanitizeText(k))
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", short(f.Fingerprint), formatType(f.Type, f.Expiry), strings.Join(cleanKeys, ", "), plural(f.Occurrences, "match", "matches"))
+			rows = append(rows, []string{
+				short(f.Fingerprint),
+				formatType(f.Type, f.Expiry),
+				strings.Join(cleanKeys, ", "),
+				plural(f.Occurrences, "match", "matches"),
+			})
 		}
-		tw.Flush()
+		writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.dim})
 		if ls.Fix != nil {
-			fmt.Fprintf(b, "  Fix: %s\n", ls.Fix.Text)
+			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(ls.Fix.Text, 84, "       "))
 		}
 	} else if ls.Unparseable {
-		fmt.Fprintf(b, "\nLocal Claude settings (%s)%s\n  Not evaluated as JSON: file is not valid JSON (no secrets matched in raw lines).\n", safePath, gitNote)
+		fmt.Fprintf(b, "\n%s%s\n  %s\n", st.bold("Local Claude settings ("+safePath+")"), gitNote,
+			st.dim("Not evaluated as JSON: file is not valid JSON (no secrets matched in raw lines)."))
 	} else if ls.GitStatus == "tracked" {
-		fmt.Fprintf(b, "\nLocal Claude settings (%s)%s\n  No secrets matched here, but this file is tracked in git. Add .claude/settings.local.json to .gitignore so future local allow rules are not committed.\n", safePath, gitNote)
+		fmt.Fprintf(b, "\n%s%s\n  No secrets matched here, but this file is tracked in git. Add .claude/settings.local.json to .gitignore so future local allow rules are not committed.\n",
+			st.bold("Local Claude settings ("+safePath+")"), gitNote)
 	} else if ls.GitStatus == "unknown" {
-		fmt.Fprintf(b, "\nLocal Claude settings (%s)%s\n  No secrets matched here; git tracking status was not evaluated.\n", safePath, gitNote)
+		fmt.Fprintf(b, "\n%s%s\n  %s\n", st.bold("Local Claude settings ("+safePath+")"), gitNote,
+			st.dim("No secrets matched here; git tracking status was not evaluated."))
 	}
 	if len(ls.PublicByDesign) > 0 {
-		fmt.Fprintf(b, "\nPublic by design in local Claude settings (%s)\n", safePath)
-		tw := tabwriter.NewWriter(b, 0, 0, 2, ' ', 0)
+		fmt.Fprintf(b, "\n%s\n", st.bold("Public by design in local Claude settings ("+safePath+")"))
+		rows := make([][]string, 0, len(ls.PublicByDesign))
 		for _, f := range ls.PublicByDesign {
 			cleanKeys := make([]string, len(f.Keys))
 			for i, k := range f.Keys {
 				cleanKeys[i] = sanitizeText(k)
 			}
-			fmt.Fprintf(tw, "  %s\t%s\t%s\n", short(f.Fingerprint), f.Type, strings.Join(cleanKeys, ", "))
+			rows = append(rows, []string{short(f.Fingerprint), f.Type, strings.Join(cleanKeys, ", ")})
 		}
-		tw.Flush()
+		writeTable(b, rows, []func(string) string{st.dim, nil, st.dim})
 	}
 }
 
@@ -297,13 +417,128 @@ func locateSource(l scan.Location) string {
 	return label
 }
 
-// LocateText writes a terminal report of file and line locations for one
-// fingerprint prefix. It prints metadata only, never a secret value.
+type locateGroup struct {
+	fp     string
+	typ    string
+	expiry string
+	public bool
+	claims string
+	occ    int
+	locs   []scan.Location
+}
+
+// sourcePriority ranks entry sources so batch audit mode (--locate all) picks
+// the most informative examples first (e.g., file_read / shell_output / typed
+// ahead of "other").
+var sourcePriority = map[string]int{
+	"settings_local": 0,
+	"file_read":      1,
+	"shell_output":   2,
+	"mcp_result":     3,
+	"typed":          4,
+	"agent_command":  5,
+	"other":          6,
+}
+
+// collapseOtherOnSameLine drops redundant "other" entries when a recognised
+// entry source (file_read, shell_output, typed, agent_command, mcp_result)
+// already covers the exact same file and line number.
+func collapseOtherOnSameLine(locs []scan.Location) []scan.Location {
+	type fl struct {
+		file string
+		line int
+	}
+	hasKnown := map[fl]bool{}
+	for _, l := range locs {
+		if l.Source != "other" {
+			hasKnown[fl{l.File, l.Line}] = true
+		}
+	}
+	out := make([]scan.Location, 0, len(locs))
+	for _, l := range locs {
+		if l.Source == "other" && hasKnown[fl{l.File, l.Line}] {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func selectExamples(locs []scan.Location, limit int) []scan.Location {
+	locs = collapseOtherOnSameLine(locs)
+	if limit <= 0 || len(locs) <= limit {
+		return locs
+	}
+	ordered := make([]scan.Location, len(locs))
+	copy(ordered, locs)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		pi, ok := sourcePriority[ordered[i].Source]
+		if !ok {
+			pi = 99
+		}
+		pj, ok := sourcePriority[ordered[j].Source]
+		if !ok {
+			pj = 99
+		}
+		if pi != pj {
+			return pi < pj
+		}
+		// Prefer entries with context snippets and more recent timestamps.
+		if (ordered[i].Context != "") != (ordered[j].Context != "") {
+			return ordered[i].Context != ""
+		}
+		if ordered[i].Time != ordered[j].Time {
+			return ordered[i].Time > ordered[j].Time
+		}
+		return false
+	})
+	picked := make([]scan.Location, 0, limit)
+	seenSrc := map[string]bool{}
+	for _, l := range ordered {
+		if !seenSrc[l.Source] {
+			picked = append(picked, l)
+			seenSrc[l.Source] = true
+			if len(picked) == limit {
+				return picked
+			}
+		}
+	}
+	for _, l := range ordered {
+		dup := false
+		for _, p := range picked {
+			if p.File == l.File && p.Line == l.Line && p.Source == l.Source && p.FilePath == l.FilePath {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			picked = append(picked, l)
+			if len(picked) == limit {
+				break
+			}
+		}
+	}
+	return picked
+}
+
+// LocateText writes a grouped terminal audit report of file and line locations
+// (and optional redacted context snippets). It never prints a secret value.
 func LocateText(w io.Writer, r *scan.LocateReport) error {
+	st := newStyler(w)
 	var b strings.Builder
-	fmt.Fprintf(&b, "Tagmark locate · fingerprint %s · offline, nothing left this machine\n", r.Query)
+
+	scope := "fingerprint " + r.Query
+	if r.All {
+		scope = "all findings"
+	}
+	timing := ""
+	if r.DurationMS > 0 {
+		timing = fmt.Sprintf(" · %.1fs", float64(r.DurationMS)/1000)
+	}
+	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark locate"), st.dim(fmt.Sprintf("· %s · offline, nothing left this machine%s", scope, timing)))
+
 	ne := r.NotEvaluated
-	if ne.UnparseableLines > 0 || ne.UnreadableFiles > 0 || ne.UnreadableFolders > 0 || ne.UnreadableSettings {
+	if ne.UnparseableLines > 0 || ne.UnreadableFiles > 0 || ne.UnreadableFolders > 0 || ne.UnreadableSettings || ne.IgnoredSecrets > 0 {
 		var parts []string
 		if ne.UnparseableLines > 0 {
 			parts = append(parts, plural(ne.UnparseableLines, "unparseable line", "unparseable lines"))
@@ -314,40 +549,214 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 		if ne.UnreadableSettings {
 			parts = append(parts, "unreadable .claude/settings.local.json")
 		}
-		fmt.Fprintf(&b, "Not evaluated: %s\n", strings.Join(parts, ", "))
+		if ne.IgnoredSecrets > 0 {
+			parts = append(parts, plural(ne.IgnoredSecrets, "ignored fingerprint", "ignored fingerprints"))
+		}
+		b.WriteString(st.dim("Not evaluated: "+strings.Join(parts, ", ")) + "\n")
 	}
+
 	if len(r.Locations) == 0 {
-		fmt.Fprintf(&b, "\nNo matches found for fingerprint prefix %s in the evaluated files.\n", r.Query)
-		b.WriteString("That covers only files currently evaluated on this machine, not deleted transcripts or other machines.\n")
-		fmt.Fprintf(&b, "\nFingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.\n", r.Fingerprint.KeyID)
+		if r.All {
+			b.WriteString("\n" + st.bold("No near misses found in the evaluated files.") + "\n")
+		} else {
+			fmt.Fprintf(&b, "\n%s\n", st.bold(fmt.Sprintf("No matches found for fingerprint prefix %s in the evaluated files.", r.Query)))
+		}
+		b.WriteString(st.dim("That covers only files currently evaluated on this machine, not deleted transcripts or other machines.") + "\n")
+		b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
+
 	fmt.Fprintf(&b, "%s in %s\n",
-		plural(len(r.Matched), "matching fingerprint", "matching fingerprints"),
+		st.amberBold(plural(len(r.Matched), "matching fingerprint", "matching fingerprints")),
 		plural(len(r.Locations), "location", "locations"))
-	if len(r.Matched) > 1 {
-		b.WriteString("Note: prefix matched more than one fingerprint; pass a longer prefix to narrow it.\n")
+	if !r.All && !strings.Contains(r.Query, ",") && len(r.Matched) > 1 {
+		b.WriteString(st.amber("Note: prefix matched more than one fingerprint; pass a longer prefix to narrow it.") + "\n")
 	}
-	b.WriteString("\n")
-	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+
+	// Group by fingerprint so multi-hit audits are scannable.
+	byFP := map[string]*locateGroup{}
 	for _, l := range r.Locations {
-		typ := l.Type
-		if l.Public {
+		g := byFP[l.Fingerprint]
+		if g == nil {
+			g = &locateGroup{fp: l.Fingerprint, typ: l.Type, expiry: l.Expiry, public: l.Public, claims: l.Claims}
+			byFP[l.Fingerprint] = g
+		} else {
+			// Private occurrence overrides public-by-design across locations.
+			if !l.Public && g.public {
+				g.public = false
+				g.typ = l.Type
+			}
+			if g.expiry == "" && l.Expiry != "" {
+				g.expiry = l.Expiry
+			}
+			if g.claims == "" && l.Claims != "" {
+				g.claims = l.Claims
+			}
+		}
+		g.occ += l.Occurrences
+		g.locs = append(g.locs, l)
+	}
+	var nearMissGroups, publicGroups []*locateGroup
+	for _, g := range byFP {
+		if g.public {
+			publicGroups = append(publicGroups, g)
+		} else {
+			nearMissGroups = append(nearMissGroups, g)
+		}
+	}
+	sortGroups := func(gs []*locateGroup) {
+		sort.Slice(gs, func(i, j int) bool {
+			if gs[i].occ != gs[j].occ {
+				return gs[i].occ > gs[j].occ
+			}
+			return gs[i].fp < gs[j].fp
+		})
+	}
+	sortGroups(nearMissGroups)
+	sortGroups(publicGroups)
+
+	exampleCap := 0
+	if r.All {
+		exampleCap = 2
+	}
+
+	writeGroup := func(g *locateGroup) {
+		typ := formatType(g.typ, g.expiry)
+		if g.public {
 			typ += " (public)"
 		}
-		place := sanitizeText(l.File)
-		if l.Line > 0 {
-			place = fmt.Sprintf("%s:%d", place, l.Line)
+		fpLabel := st.amberBold(short(g.fp))
+		if g.public {
+			fpLabel = st.dim(short(g.fp))
 		}
-		sess := ""
-		if l.SessionID != "" {
-			sess = "session " + sanitizeText(l.SessionID)
+		dedupLocs := collapseOtherOnSameLine(g.locs)
+		fmt.Fprintf(&b, "\n%s  %s  %s\n",
+			fpLabel,
+			st.bold(typ),
+			st.dim(fmt.Sprintf("%s · %s", plural(len(dedupLocs), "location", "locations"), plural(g.occ, "match", "matches"))))
+		// Skip "claims: exp=none" when the header already says "(no expiry)".
+		if g.claims != "" && !(g.claims == "exp=none" && g.expiry == "no_expiry") {
+			fmt.Fprintf(&b, "  %s %s\n", st.cyan("claims: "), sanitizeText(g.claims))
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", short(l.Fingerprint), typ, locateSource(l), place, sess, l.Time)
+		shown := selectExamples(dedupLocs, exampleCap)
+		srcWidth := 0
+		for _, l := range shown {
+			if n := len([]rune(locateSource(l))); n > srcWidth {
+				srcWidth = n
+			}
+		}
+		for i, l := range shown {
+			src := locateSource(l)
+			place := sanitizeText(l.File)
+			base := path.Base(strings.ReplaceAll(l.File, "\\", "/"))
+			if l.Line > 0 {
+				place = fmt.Sprintf("%s:%d", place, l.Line)
+			}
+			var meta []string
+			// Omit redundant "session <id>" when the filename already is <id>.jsonl.
+			if l.SessionID != "" && base != l.SessionID+".jsonl" {
+				meta = append(meta, "session "+sanitizeText(l.SessionID))
+			}
+			if l.Time != "" {
+				meta = append(meta, l.Time)
+			}
+			tail := ""
+			if len(meta) > 0 {
+				tail = "  " + st.dim(strings.Join(meta, "  "))
+			}
+			fmt.Fprintf(&b, "  %s %s  %s%s\n",
+				st.dim(fmt.Sprintf("%d.", i+1)),
+				padRight(src, srcWidth),
+				place,
+				tail)
+			if l.Context != "" {
+				fmt.Fprintf(&b, "     %s %s\n", st.cyan("context:"), st.highlightRedacted(sanitizeText(l.Context)))
+			}
+		}
+		if hidden := len(dedupLocs) - len(shown); hidden > 0 {
+			cmd := fmt.Sprintf("tagmark scan --locate %s", short(g.fp))
+			if r.IncludeContext {
+				cmd += " --context"
+			}
+			fmt.Fprintf(&b, "  %s\n", st.dim(fmt.Sprintf("+%s (run '%s' to list all)", plural(hidden, "more location", "more locations"), cmd)))
+		}
 	}
-	tw.Flush()
-	fmt.Fprintf(&b, "\nFingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.\n", r.Fingerprint.KeyID)
+
+	for _, g := range nearMissGroups {
+		writeGroup(g)
+	}
+	if len(publicGroups) > 0 {
+		if len(nearMissGroups) > 0 {
+			b.WriteString("\n" + st.bold("Public by design (not near misses)") + "\n")
+		}
+		for _, g := range publicGroups {
+			writeGroup(g)
+		}
+	}
+
+	if r.IncludeContext {
+		b.WriteString("\n" + st.dim("Context snippets replace every matched secret with [REDACTED], but may show nearby unrecognised text from the same line. Keep output local.") + "\n")
+	}
+	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// IgnoreJSON writes the auditable ignore list as one indented JSON document.
+func IgnoreJSON(w io.Writer, list *scan.IgnoreList, ignorePath string) error {
+	doc := struct {
+		Path    string             `json:"path"`
+		KeyID   string             `json:"key_id,omitempty"`
+		Entries []scan.IgnoreEntry `json:"entries"`
+	}{
+		Path:    ignorePath,
+		KeyID:   list.KeyID,
+		Entries: list.Entries,
+	}
+	if doc.Entries == nil {
+		doc.Entries = []scan.IgnoreEntry{}
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(doc)
+}
+
+// IgnoreText renders the auditable ignore list for the terminal.
+func IgnoreText(w io.Writer, list *scan.IgnoreList, ignorePath string) error {
+	st := newStyler(w)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark ignore list"), st.dim("· "+sanitizeText(ignorePath)))
+	if len(list.Entries) == 0 {
+		b.WriteString("\nNo ignored fingerprints recorded.\n")
+		b.WriteString(st.dim("Add one with: tagmark ignore <fingerprint> --reason \"synthetic test fixture\"") + "\n")
+		_, err := io.WriteString(w, b.String())
+		return err
+	}
+	keyNote := ""
+	if list.KeyID != "" {
+		keyNote = " · key " + list.KeyID
+	}
+	b.WriteString(st.dim(plural(len(list.Entries), "ignored fingerprint", "ignored fingerprints")+keyNote) + "\n\n")
+	entries := append([]scan.IgnoreEntry(nil), list.Entries...)
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Fingerprint < entries[j].Fingerprint
+	})
+	rows := make([][]string, 0, len(entries))
+	for _, e := range entries {
+		added := e.AddedAt
+		if len(added) >= 10 {
+			added = added[:10]
+		}
+		reason := sanitizeText(e.Reason)
+		if reason == "" {
+			reason = "(no reason recorded)"
+		}
+		rows = append(rows, []string{e.Fingerprint, added, reason})
+	}
+	writeTable(&b, rows, []func(string) string{st.amber, st.dim, nil})
+	b.WriteString("\n" + st.dim("Bypass during a scan with 'tagmark scan --include-ignored', or remove with 'tagmark ignore --remove <fingerprint>'.") + "\n")
 	_, err := io.WriteString(w, b.String())
 	return err
 }

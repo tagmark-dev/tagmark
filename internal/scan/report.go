@@ -8,14 +8,26 @@ const SchemaVersion = 1
 // Report is the result of a scan. It holds metadata only: no secret value,
 // no prompt text, no command text.
 type Report struct {
-	SchemaVersion int             `json:"schema_version"`
-	Tool          ToolInfo        `json:"tool"`
-	Fingerprint   KeyInfo         `json:"fingerprint"`
-	Scanned       Scanned         `json:"scanned"`
-	NotEvaluated  NotEvaluated    `json:"not_evaluated"`
-	Summary       Summary         `json:"summary"`
-	Repos         []Repo          `json:"repos"`
-	LocalSettings *SettingsReport `json:"local_settings,omitempty"`
+	SchemaVersion int              `json:"schema_version"`
+	Tool          ToolInfo         `json:"tool"`
+	Fingerprint   KeyInfo          `json:"fingerprint"`
+	Scanned       Scanned          `json:"scanned"`
+	NotEvaluated  NotEvaluated     `json:"not_evaluated"`
+	Summary       Summary          `json:"summary"`
+	Repos         []Repo           `json:"repos"`
+	Ignored       []IgnoredFinding `json:"ignored,omitempty"`
+	LocalSettings *SettingsReport  `json:"local_settings,omitempty"`
+}
+
+// IgnoredFinding records a secret that matched an entry in ignore.toml during
+// the scan so ignored findings remain auditable.
+type IgnoredFinding struct {
+	Fingerprint string   `json:"fingerprint"`
+	Type        string   `json:"type"`
+	Reason      string   `json:"reason,omitempty"`
+	AddedAt     string   `json:"added_at,omitempty"`
+	Repos       []string `json:"repos"`
+	Occurrences int      `json:"occurrences"`
 }
 
 type ToolInfo struct {
@@ -70,6 +82,7 @@ type NotEvaluated struct {
 	// recognised. Tool results are where most secrets appear, so these
 	// sessions are not counted as evaluated.
 	SessionsMissingToolResults int    `json:"sessions_missing_tool_results"`
+	IgnoredSecrets             int    `json:"ignored_secrets,omitempty"`
 	Note                       string `json:"note"`
 }
 
@@ -80,6 +93,7 @@ type Summary struct {
 	SessionsEvaluated int    `json:"sessions_evaluated"`
 	Occurrences       int    `json:"occurrences"`
 	PublicByDesign    int    `json:"public_by_design"`
+	Ignored           int    `json:"ignored,omitempty"`
 	Liveness          string `json:"liveness"`
 }
 

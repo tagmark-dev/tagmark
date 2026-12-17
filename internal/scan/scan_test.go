@@ -783,3 +783,161 @@ func TestLocatePreservesParallelResultsAndPrivateOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestChooseFixPrefersKnownSourceOverOther(t *testing.T) {
+	secrets := testutil.Secrets(t)
+	lin := secrets["linear"].Value
+	gh := secrets["github_typed"].Value
+
+	// Both secrets appear in an unknown line ("other"), while one enters via
+	// typed input and one via shell output. "other" has count 2 vs 1 each, yet
+	// chooseFix must pick the known entry source instead of review-source.
+	root := t.TempDir()
+	dir := filepath.Join(root, "-work-app")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	line := func(v any) string {
+		b, _ := json.Marshal(v)
+		return string(b) + "\n"
+	}
+	body := line(map[string]any{"type": "user", "cwd": "/work/app", "message": map[string]any{"role": "user", "content": "token " + gh}}) +
+		line(map[string]any{"type": "assistant", "cwd": "/work/app", "message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "t1", "name": "Bash", "input": map[string]any{"command": "env"}},
+		}}}) +
+		line(map[string]any{"type": "user", "cwd": "/work/app", "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "LINEAR=" + lin},
+		}}}) +
+		line(map[string]any{"type": "summary", "cwd": "/work/app", "text": gh + " " + lin})
+	if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep := run(t, root)
+	if len(rep.Repos) != 1 || rep.Repos[0].Fix == nil {
+		t.Fatalf("unexpected repos: %+v", rep.Repos)
+	}
+	if rep.Repos[0].Fix.ID != "mask-shell-credentials" {
+		t.Errorf("Fix.ID = %q, want mask-shell-credentials (other must not outvote known sources)", rep.Repos[0].Fix.ID)
+	}
+
+	// Control: when ONLY "other" is present, review-source points to --locate.
+	root2 := t.TempDir()
+	dir2 := filepath.Join(root2, "-work-other")
+	if err := os.Mkdir(dir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	onlyOther := line(map[string]any{"type": "summary", "cwd": "/work/other", "text": lin})
+	if err := os.WriteFile(filepath.Join(dir2, "s1.jsonl"), []byte(onlyOther), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep2 := run(t, root2)
+	if rep2.Repos[0].Fix == nil || rep2.Repos[0].Fix.ID != "review-source" || !strings.Contains(rep2.Repos[0].Fix.Text, "tagmark scan --locate") {
+		t.Errorf("control review-source fix: %+v", rep2.Repos[0].Fix)
+	}
+}
+
+func TestLocateAllMultiPrefixAndContextRedaction(t *testing.T) {
+	set, err := rules.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets := testutil.Secrets(t)
+	lin := secrets["linear"].Value
+	gh := secrets["github_typed"].Value
+	svcJWT := secrets["supabase_service"].Value
+
+	// 1. --locate all with --context over full fixtures finds all secrets and leaks none.
+	allRep, err := scan.Locate(context.Background(), scan.Options{
+		Root:    testutil.Projects(),
+		Key:     testutil.Key(),
+		Rules:   set,
+		Context: true,
+		Version: "test",
+	}, "all")
+	if err != nil {
+		t.Fatalf("Locate all: %v", err)
+	}
+	if !allRep.All || !allRep.IncludeContext || len(allRep.Matched) < 11 {
+		t.Fatalf("Locate all header: all=%v ctx=%v matched=%d", allRep.All, allRep.IncludeContext, len(allRep.Matched))
+	}
+	sawClaims, sawContext := false, false
+	for _, loc := range allRep.Locations {
+		if loc.Context != "" {
+			sawContext = true
+			if !strings.Contains(loc.Context, "[REDACTED]") {
+				t.Errorf("context snippet lacks [REDACTED]: %q", loc.Context)
+			}
+		}
+		if loc.Claims != "" {
+			sawClaims = true
+			if !strings.Contains(loc.Claims, "iss=supabase") || strings.Contains(loc.Claims, "ref=") {
+				t.Errorf("unexpected JWT claims: %q", loc.Claims)
+			}
+		}
+	}
+	if !sawContext || !sawClaims {
+		t.Errorf("sawContext=%v sawClaims=%v, want both true", sawContext, sawClaims)
+	}
+	rawAll, _ := json.Marshal(allRep)
+	if leaked := testutil.Leaks(secrets, string(rawAll)); len(leaked) > 0 {
+		t.Errorf("Locate all --context leaked secrets: %v", leaked)
+	}
+
+	// 2. Comma-separated multi-prefix locate returns only requested fingerprints.
+	linFP := testutil.Key().Sum(lin)
+	ghFP := testutil.Key().Sum(gh)
+	multiRep, err := scan.Locate(context.Background(), scan.Options{
+		Root:  testutil.Projects(),
+		Key:   testutil.Key(),
+		Rules: set,
+	}, linFP[:8]+", "+ghFP[:8])
+	if err != nil {
+		t.Fatalf("Locate multi: %v", err)
+	}
+	if len(multiRep.Matched) != 2 {
+		t.Errorf("multi matched = %d, want 2: %v", len(multiRep.Matched), multiRep.Matched)
+	}
+
+	// 3. Adjacent and edge-clipped second secret on the same line MUST also be redacted!
+	root := t.TempDir()
+	dir := filepath.Join(root, "-work-edge")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Put gh starting ~55 bytes before lin so the tail of gh overlaps lin's 48-byte left margin!
+	padding := strings.Repeat("x", 20)
+	sameLine := "FIRST=" + gh + " " + padding + " SECOND=" + lin + " THIRD=" + svcJWT
+	rawLine, _ := json.Marshal(map[string]any{
+		"type": "user", "cwd": "/work/edge",
+		"message": map[string]any{"role": "user", "content": sameLine},
+	})
+	if err := os.WriteFile(filepath.Join(dir, "s1.jsonl"), append(rawLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clipRep, err := scan.Locate(context.Background(), scan.Options{
+		Root:    root,
+		Key:     testutil.Key(),
+		Rules:   set,
+		Context: true,
+	}, linFP[:8])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(clipRep.Locations) != 1 {
+		t.Fatalf("locations = %d, want 1", len(clipRep.Locations))
+	}
+	ctxSnippet := clipRep.Locations[0].Context
+	if !strings.Contains(ctxSnippet, "SECOND=[REDACTED]") {
+		t.Errorf("expected SECOND=[REDACTED] in snippet: %q", ctxSnippet)
+	}
+	if leaked := testutil.Leaks(secrets, ctxSnippet); len(leaked) > 0 {
+		t.Errorf("clipped adjacent secret leaked into context snippet %q: %v", ctxSnippet, leaked)
+	}
+
+	// Invalid multi-prefix queries are rejected.
+	for _, bad := range []string{"", "abcdef,", ",abcdef", "abcdef,bad"} {
+		if _, _, err := scan.ParseLocateQuery(bad); err == nil {
+			t.Errorf("ParseLocateQuery(%q) succeeded, want error", bad)
+		}
+	}
+}

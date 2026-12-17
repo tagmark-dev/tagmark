@@ -3,7 +3,6 @@ package scan
 import (
 	"fmt"
 	"path"
-	"sort"
 	"strings"
 
 	"github.com/tagmark-dev/tagmark/internal/transcript"
@@ -42,6 +41,12 @@ func chooseFix(found []Finding) *Fix {
 	}
 	top, n := transcript.Other, 0
 	for _, src := range sourceOrder {
+		// Only fall back to "other" when no finding has a recognised entry
+		// source; otherwise assistant echoes / summary lines ("other") would
+		// outvote the actual entry vector.
+		if src == transcript.Other {
+			continue
+		}
 		if counts[string(src)] > n {
 			top, n = src, counts[string(src)]
 		}
@@ -63,7 +68,11 @@ func chooseFix(found []Finding) *Fix {
 		fix = Fix{ID: "stop-pasting-secrets", Text: "These were typed or pasted into the prompt. Keep them in an environment variable " +
 			"or a secret manager and refer to them by name."}
 	default:
-		fix = Fix{ID: "review-source", Text: "The transcripts do not show how these reached the session. Check the sessions listed."}
+		pronoun := "these"
+		if len(found) == 1 {
+			pronoun = "this"
+		}
+		fix = Fix{ID: "review-source", Text: "The transcripts do not show how " + pronoun + " reached the session. Run 'tagmark scan --locate <fingerprint>' to see file and line."}
 	}
 	noun, verb := "these "+fmt.Sprint(len(found))+" secrets", "they were"
 	if len(found) == 1 {
@@ -115,7 +124,6 @@ func denyRules(found []Finding) string {
 	if len(out) == 0 {
 		return "a Read(...) rule for each file"
 	}
-	sort.Strings(out)
 	if len(out) > 4 {
 		out = append(out[:4], "...")
 	}

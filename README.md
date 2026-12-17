@@ -68,12 +68,22 @@ Fingerprints are keyed hashes (key 0eea2f5c, kept on this machine). No secret va
 ### Useful flags
 
 ```bash
-# Locate the exact transcript file (or .claude/settings.local.json) and line number for a finding
-# without printing the secret value:
-tagmark scan --locate df44df0a
+# Audit every finding in one pass with redacted single-line context and safe JWT claims:
+tagmark scan --locate all --context
 
-# Machine-readable JSON output (schema v1):
+# Locate one or more specific fingerprints (file + line, optionally with redacted context):
+tagmark scan --locate df44df0a --context
+tagmark scan --locate df44df0a,65818bef --context
+
+# Silence verified test/synthetic fingerprints in an auditable hash-only list (~/.config/tagmark/ignore.toml):
+tagmark ignore df44df0a --reason "synthetic unit-test fixture"
+tagmark ignore                         # audit all ignored fingerprints and reasons
+tagmark ignore --remove df44df0a       # unignore a fingerprint
+tagmark scan --include-ignored         # bypass ignore.toml for a full audit
+
+# Machine-readable JSON output (schema v1) or verbose parser telemetry:
 tagmark scan --json
+tagmark scan --verbose
 
 # Scan a custom transcripts directory or a specific repo's .claude/settings.local.json:
 tagmark scan --path /path/to/projects --repo /path/to/repo

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -36,6 +37,14 @@ type Options struct {
 	// RepoDir, when set, checks <RepoDir>/.claude/settings.local.json (or
 	// the enclosing git working tree root) for hardcoded secrets.
 	RepoDir string
+	// Context, when true during Locate, includes a single-line redacted
+	// context snippet around each match and allowlisted JWT structural claims.
+	Context bool
+	// Ignore lists auditable fingerprints to exclude from near-miss counts
+	// unless IncludeIgnored is true.
+	Ignore *IgnoreList
+	// IncludeIgnored bypasses Ignore so every finding is reported.
+	IncludeIgnored bool
 }
 
 // Rules that wrap another credential (a curl command carrying a token). When
@@ -150,6 +159,7 @@ func (h *hit) merge(o *hit) {
 type job struct {
 	proj, sess int
 	path       string
+	size       int64
 }
 
 type fileResult struct {
@@ -184,10 +194,22 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	for pi, p := range disc.Projects {
 		for si, s := range p.Sessions {
 			for _, f := range s.Files {
-				jobs = append(jobs, job{proj: pi, sess: si, path: f})
+				var sz int64
+				if info, err := os.Stat(f); err == nil {
+					sz = info.Size()
+				}
+				jobs = append(jobs, job{proj: pi, sess: si, path: f, size: sz})
 			}
 		}
 	}
+	// Schedule largest transcripts first (LPT) so one giant session does not
+	// stall the worker pool tail after smaller files finish.
+	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].size != jobs[j].size {
+			return jobs[i].size > jobs[j].size
+		}
+		return jobs[i].path < jobs[j].path
+	})
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.NumCPU()
@@ -344,6 +366,31 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
+	type ignoredAcc struct {
+		entry IgnoreEntry
+		typ   string
+		repos set
+		occ   int
+	}
+	ignoredByFP := map[string]*ignoredAcc{}
+	recordIgnored := func(fp, typ, repoName string, occ int, entry *IgnoreEntry) {
+		acc := ignoredByFP[fp]
+		if acc == nil {
+			acc = &ignoredAcc{entry: *entry, typ: typ, repos: set{}}
+			ignoredByFP[fp] = acc
+		}
+		if acc.typ == "" {
+			acc.typ = typ
+		}
+		acc.repos.add(repoName)
+		acc.occ += occ
+	}
+	keyID := opts.Key.ID()
+	activeIgnore := opts.Ignore
+	if opts.IncludeIgnored {
+		activeIgnore = nil
+	}
+
 	unique, affectedAll := set{}, 0
 	for _, key := range groupOrder {
 		g := groups[key]
@@ -367,6 +414,10 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			if h.public() {
 				repo.PublicByDesign = append(repo.PublicByDesign, f)
 				rep.Summary.PublicByDesign++
+				continue
+			}
+			if entry := activeIgnore.Match(fp, keyID); entry != nil {
+				recordIgnored(fp, f.Type, repo.Name, h.occ, entry)
 				continue
 			}
 			repo.NearMisses = append(repo.NearMisses, f)
@@ -405,6 +456,38 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	rep.Summary.SessionsEvaluated = rep.Scanned.Sessions - rep.NotEvaluated.SessionsWithoutText - rep.NotEvaluated.SessionsMissingToolResults
 	if opts.RepoDir != "" {
 		rep.LocalSettings = scanLocalSettings(opts, now, clean)
+		if rep.LocalSettings != nil && activeIgnore != nil && len(rep.LocalSettings.NearMisses) > 0 {
+			kept := make([]SettingsFinding, 0, len(rep.LocalSettings.NearMisses))
+			for _, sf := range rep.LocalSettings.NearMisses {
+				if entry := activeIgnore.Match(sf.Fingerprint, keyID); entry != nil {
+					recordIgnored(sf.Fingerprint, sf.Type, rep.LocalSettings.Path, sf.Occurrences, entry)
+					continue
+				}
+				kept = append(kept, sf)
+			}
+			rep.LocalSettings.NearMisses = kept
+			if len(kept) == 0 {
+				rep.LocalSettings.Fix = nil
+			}
+		}
+	}
+	if len(ignoredByFP) > 0 {
+		rep.Ignored = make([]IgnoredFinding, 0, len(ignoredByFP))
+		for fp, acc := range ignoredByFP {
+			rep.Ignored = append(rep.Ignored, IgnoredFinding{
+				Fingerprint: fp,
+				Type:        acc.typ,
+				Reason:      clean.label(acc.entry.Reason),
+				AddedAt:     acc.entry.AddedAt,
+				Repos:       acc.repos.sorted(),
+				Occurrences: acc.occ,
+			})
+		}
+		sort.Slice(rep.Ignored, func(i, j int) bool {
+			return rep.Ignored[i].Fingerprint < rep.Ignored[j].Fingerprint
+		})
+		rep.Summary.Ignored = len(rep.Ignored)
+		rep.NotEvaluated.IgnoredSecrets = len(rep.Ignored)
 	}
 	rep.Scanned.DurationMS = time.Since(start).Milliseconds()
 	return rep, nil
