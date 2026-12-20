@@ -15,8 +15,10 @@ type Report struct {
 	NotEvaluated  NotEvaluated     `json:"not_evaluated"`
 	Summary       Summary          `json:"summary"`
 	Repos         []Repo           `json:"repos"`
-	Ignored       []IgnoredFinding `json:"ignored,omitempty"`
-	LocalSettings *SettingsReport  `json:"local_settings,omitempty"`
+	Ignored       []IgnoredFinding     `json:"ignored,omitempty"`
+	LocalSettings *SettingsReport      `json:"local_settings,omitempty"`
+	ContextToCode *ContextToCodeReport `json:"context_to_code,omitempty"`
+	Posture       *PostureReport       `json:"posture,omitempty"`
 }
 
 // IgnoredFinding records a secret that matched an entry in ignore.toml during
@@ -153,7 +155,8 @@ type SettingsReport struct {
 	Fix            *Fix              `json:"fix,omitempty"`
 }
 
-// SettingsFinding is one unique secret found in .claude/settings.local.json.
+// SettingsFinding is one unique secret found in a local agent or MCP config
+// file (such as .claude/settings.local.json, .mcp.json, or config.toml).
 type SettingsFinding struct {
 	Fingerprint string   `json:"fingerprint"`
 	Type        string   `json:"type"`
@@ -161,4 +164,78 @@ type SettingsFinding struct {
 	Keys        []string `json:"keys"`
 	Occurrences int      `json:"occurrences"`
 	Expiry      string   `json:"expiry,omitempty"`
+}
+
+// PostureReport summarizes local agent and MCP configuration exposure found on
+// disk: plaintext credentials in MCP/agent configs, configured MCP servers and
+// custom model routes, and guardrail posture checks.
+type PostureReport struct {
+	FilesChecked  []string           `json:"files_checked"`
+	ConfigSecrets []ConfigSecretFile `json:"config_secrets,omitempty"`
+	MCPServers    []PostureMCP       `json:"mcp_servers,omitempty"`
+	Routes        []PostureRoute     `json:"routes,omitempty"`
+	Guardrails    []GuardrailCheck   `json:"guardrails,omitempty"`
+	Fixes         []Fix              `json:"fixes,omitempty"`
+	NotEvaluated  []string           `json:"not_evaluated,omitempty"`
+}
+
+// ConfigSecretFile describes credentials found in an agent or MCP config file
+// (such as .mcp.json, ~/.claude.json, .claude/settings.json, or
+// .codex/config.toml).
+type ConfigSecretFile struct {
+	Path           string            `json:"path"`
+	Kind           string            `json:"kind"` // "mcp_config" or "agent_config"
+	GitStatus      string            `json:"git_status,omitempty"`
+	Unreadable     bool              `json:"unreadable,omitempty"`
+	Unparseable    bool              `json:"unparseable,omitempty"`
+	NearMisses     []SettingsFinding `json:"near_misses"`
+	PublicByDesign []SettingsFinding `json:"public_by_design,omitempty"`
+}
+
+// PostureMCP describes one configured MCP server found in local config files.
+// Secrets, env values, headers and arbitrary arguments are never stored here.
+type PostureMCP struct {
+	Name               string `json:"name"`
+	Kind               string `json:"kind"`  // "stdio", "http", "sse"
+	Scope              string `json:"scope"` // "project", "user", "local", "codex-project", "codex-user"
+	Endpoint           string `json:"endpoint,omitempty"`
+	Package            string `json:"package,omitempty"`
+	Version            string `json:"version,omitempty"`
+	HasPlaintextSecret bool   `json:"has_plaintext_secret,omitempty"`
+}
+
+// PostureRoute describes one custom or cloud model route configured in local
+// agent settings. BaseURL is stripped to scheme, host and port only.
+type PostureRoute struct {
+	Agent    string `json:"agent"` // "claude-code" or "codex"
+	Scope    string `json:"scope"` // "project", "user", "codex-project", or "codex-user"
+	Provider string `json:"provider"`
+	BaseURL  string `json:"base_url"`
+}
+
+// GuardrailCheck is one verifiable check on local agent guardrail settings.
+type GuardrailCheck struct {
+	ID     string `json:"id"`
+	Status string `json:"status"` // "configured", "missing", "warning", "not_evaluated"
+	Detail string `json:"detail"`
+}
+
+// ContextToCodeReport lists near-miss secrets seen in agent transcripts that
+// also appear in files inside the scanned repository working tree.
+type ContextToCodeReport struct {
+	RepoPath        string                 `json:"repo_path"`
+	FilesScanned    int                    `json:"files_scanned"`
+	UnreadableFiles int                    `json:"unreadable_files,omitempty"`
+	Truncated       bool                   `json:"truncated,omitempty"`
+	Findings        []ContextToCodeFinding `json:"findings"`
+	Fix             *Fix                   `json:"fix,omitempty"`
+}
+
+// ContextToCodeFinding is one transcript near-miss secret found in a repo file.
+type ContextToCodeFinding struct {
+	Fingerprint string `json:"fingerprint"`
+	Type        string `json:"type"`
+	File        string `json:"file"`
+	Line        int    `json:"line"`
+	GitStatus   string `json:"git_status"` // "tracked", "untracked", "not_git", "unknown"
 }

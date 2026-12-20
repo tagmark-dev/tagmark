@@ -59,6 +59,8 @@ var sourceLabel = map[string]string{
 	"typed":          "typed",
 	"agent_command":  "agent command",
 	"settings_local": "local settings",
+	"mcp_config":     "MCP config",
+	"agent_config":   "agent config",
 	"other":          "other",
 }
 
@@ -189,7 +191,14 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 	var b strings.Builder
 	s, sum, ne := r.Scanned, r.Summary, r.NotEvaluated
 
-	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark scan"), st.dim("· Claude Code transcripts · offline, nothing left this machine"))
+	agentHeader := "Claude Code transcripts"
+	switch s.Agent {
+	case "codex":
+		agentHeader = "Codex transcripts"
+	case "claude-code, codex":
+		agentHeader = "Claude Code & Codex transcripts"
+	}
+	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark scan"), st.dim("· "+agentHeader+" · offline, nothing left this machine"))
 	metaLine := fmt.Sprintf("%s in %s", plural(s.Sessions, "session", "sessions"), plural(s.Repos, "repo", "repos"))
 	if s.First != nil && s.Last != nil {
 		metaLine += fmt.Sprintf(" · %s to %s", s.First.UTC().Format("2006-01-02"), s.Last.UTC().Format("2006-01-02"))
@@ -310,6 +319,20 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 		}
 		writeLocalSettings(&b, ls, st)
 	}
+	if c2c := r.ContextToCode; c2c != nil && (len(c2c.Findings) > 0 || c2c.Truncated || c2c.UnreadableFiles > 0) {
+		if len(c2c.Findings) > 0 {
+			hasLocateTargets = true
+		}
+		writeContextToCode(&b, c2c, st)
+	}
+	if p := r.Posture; p != nil {
+		for _, cf := range p.ConfigSecrets {
+			if len(cf.NearMisses) > 0 || len(cf.PublicByDesign) > 0 {
+				hasLocateTargets = true
+			}
+		}
+		writePosture(&b, p, st)
+	}
 	if hasLocateTargets {
 		fmt.Fprintf(&b, "\n%s Run %s (or %s) to inspect redacted context without printing secret values.\n",
 			st.cyanBold("Tip:"),
@@ -393,6 +416,178 @@ func writeLocalSettings(b *strings.Builder, ls *scan.SettingsReport, st styler) 
 	}
 }
 
+func writeContextToCode(b *strings.Builder, c2c *scan.ContextToCodeReport, st styler) {
+	safeRepo := sanitizeText(c2c.RepoPath)
+	if len(c2c.Findings) > 0 {
+		fmt.Fprintf(b, "\n%s    %s %s\n",
+			st.bold("Context to code ("+safeRepo+")"),
+			st.redBold(plural(len(c2c.Findings), "match in repo files", "matches in repo files")),
+			st.dim("· secrets seen in transcripts and present on disk"))
+		rows := make([][]string, 0, len(c2c.Findings))
+		for _, f := range c2c.Findings {
+			gitLabel := "git: " + f.GitStatus
+			if f.GitStatus == "tracked" {
+				gitLabel = "git: tracked (exposed if pushed)"
+			} else if f.GitStatus == "not_git" {
+				gitLabel = "not a git repo"
+			}
+			rows = append(rows, []string{
+				short(f.Fingerprint),
+				f.Type,
+				fmt.Sprintf("%s:%d", sanitizeText(f.File), f.Line),
+				gitLabel,
+			})
+		}
+		writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.redBold})
+		if c2c.Fix != nil {
+			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(c2c.Fix.Text, 84, "       "))
+		}
+	} else {
+		fmt.Fprintf(b, "\n%s\n", st.bold("Context to code ("+safeRepo+")"))
+	}
+	var notes []string
+	if c2c.Truncated {
+		notes = append(notes, fmt.Sprintf("stopped at scan limit after %s", plural(c2c.FilesScanned, "file", "files")))
+	}
+	if c2c.UnreadableFiles > 0 {
+		notes = append(notes, plural(c2c.UnreadableFiles, "unreadable file", "unreadable files"))
+	}
+	if len(notes) > 0 {
+		fmt.Fprintf(b, "  %s\n", st.dim("Not evaluated: "+strings.Join(notes, ", ")))
+	}
+}
+
+func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
+	if len(p.ConfigSecrets) == 0 && len(p.MCPServers) == 0 && len(p.Routes) == 0 && len(p.Guardrails) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "\n%s", st.bold("Agent & MCP config posture"))
+	if len(p.FilesChecked) > 0 {
+		fmt.Fprintf(b, " %s", st.dim(fmt.Sprintf("· %s checked", plural(len(p.FilesChecked), "file", "files"))))
+	}
+	b.WriteByte('\n')
+
+	// Plaintext secrets in MCP & agent config files.
+	for _, cf := range p.ConfigSecrets {
+		safePath := sanitizeText(cf.Path)
+		gitNote := ""
+		switch cf.GitStatus {
+		case "tracked":
+			gitNote = " " + st.redBold("· git: tracked (exposed if pushed)")
+		case "untracked":
+			gitNote = " " + st.dim("· git: untracked")
+		case "unknown":
+			gitNote = " " + st.amber("· git: tracking status not evaluated")
+		}
+		if cf.Unreadable {
+			fmt.Fprintf(b, "  %s%s  %s\n", st.bold(safePath), gitNote, st.dim("not evaluated (unreadable)"))
+			continue
+		}
+		if len(cf.NearMisses) > 0 {
+			fmt.Fprintf(b, "  %s    %s%s\n", st.bold(safePath), st.amberBold(plural(len(cf.NearMisses), "plaintext secret", "plaintext secrets")), gitNote)
+			if cf.Unparseable {
+				b.WriteString("    " + st.amber("Note: file is not valid syntax; scanned raw lines.") + "\n")
+			}
+			rows := make([][]string, 0, len(cf.NearMisses))
+			for _, f := range cf.NearMisses {
+				cleanKeys := make([]string, 0, 2)
+				for i, k := range f.Keys {
+					if i == 2 {
+						cleanKeys = append(cleanKeys, "...")
+						break
+					}
+					cleanKeys = append(cleanKeys, sanitizeText(k))
+				}
+				rows = append(rows, []string{
+					short(f.Fingerprint),
+					formatType(f.Type, f.Expiry),
+					strings.Join(cleanKeys, ", "),
+					plural(f.Occurrences, "match", "matches"),
+				})
+			}
+			writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.dim})
+		} else if cf.Unparseable {
+			fmt.Fprintf(b, "  %s%s  %s\n", st.bold(safePath), gitNote, st.dim("not evaluated as structured syntax (invalid format; no secrets matched in raw lines)"))
+		}
+		if len(cf.PublicByDesign) > 0 {
+			fmt.Fprintf(b, "  %s %s\n", st.bold(safePath), st.dim("· public by design (not near misses)"))
+			rows := make([][]string, 0, len(cf.PublicByDesign))
+			for _, f := range cf.PublicByDesign {
+				cleanKeys := make([]string, len(f.Keys))
+				for i, k := range f.Keys {
+					cleanKeys[i] = sanitizeText(k)
+				}
+				rows = append(rows, []string{short(f.Fingerprint), f.Type, strings.Join(cleanKeys, ", ")})
+			}
+			writeTable(b, rows, []func(string) string{st.dim, nil, st.dim})
+		}
+	}
+
+	// MCP servers inventory.
+	if len(p.MCPServers) > 0 {
+		fmt.Fprintf(b, "  %s\n", st.bold(fmt.Sprintf("Configured MCP servers (%d)", len(p.MCPServers))))
+		rows := make([][]string, 0, len(p.MCPServers))
+		for _, m := range p.MCPServers {
+			target := m.Package
+			if m.Version != "" {
+				target += "@" + m.Version
+			}
+			if m.Endpoint != "" {
+				target = m.Endpoint
+			}
+			flag := ""
+			if m.HasPlaintextSecret {
+				flag = "plaintext secret in config"
+			}
+			rows = append(rows, []string{
+				sanitizeText(m.Name),
+				sanitizeText(m.Kind),
+				sanitizeText(m.Scope),
+				sanitizeText(target),
+				flag,
+			})
+		}
+		writeTable(b, rows, []func(string) string{st.bold, st.dim, st.dim, nil, st.amberBold})
+	}
+
+	// Custom model routes.
+	if len(p.Routes) > 0 {
+		fmt.Fprintf(b, "  %s\n", st.bold(fmt.Sprintf("Configured custom model routes (%d)", len(p.Routes))))
+		rows := make([][]string, 0, len(p.Routes))
+		for _, rt := range p.Routes {
+			rows = append(rows, []string{
+				sanitizeText(rt.Agent),
+				sanitizeText(rt.Provider),
+				sanitizeText(rt.BaseURL),
+				sanitizeText(rt.Scope),
+			})
+		}
+		writeTable(b, rows, []func(string) string{st.dim, st.bold, nil, st.dim})
+	}
+
+	// Guardrail posture checks.
+	if len(p.Guardrails) > 0 {
+		rows := make([][]string, 0, len(p.Guardrails))
+		for _, g := range p.Guardrails {
+			rows = append(rows, []string{g.ID, g.Status, sanitizeText(g.Detail)})
+		}
+		statusStyle := func(s string) string {
+			if s == "configured" {
+				return st.dim(s)
+			}
+			return st.amber(s)
+		}
+		writeTable(b, rows, []func(string) string{st.bold, statusStyle, st.dim})
+	}
+
+	for _, fix := range p.Fixes {
+		fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(fix.Text, 84, "       "))
+	}
+	if len(p.NotEvaluated) > 0 {
+		fmt.Fprintf(b, "  %s\n", st.dim("Posture not evaluated: "+strings.Join(p.NotEvaluated, ", ")))
+	}
+}
+
 // LocateJSON writes a locate report as one indented JSON document.
 func LocateJSON(w io.Writer, r *scan.LocateReport) error {
 	enc := json.NewEncoder(w)
@@ -411,7 +606,7 @@ func locateSource(l scan.Location) string {
 		label += " (" + sanitizeText(path.Base(strings.ReplaceAll(l.FilePath, "\\", "/"))) + ")"
 	case l.Source == "mcp_result" && l.MCPServer != "":
 		label += " (" + sanitizeText(l.MCPServer) + ")"
-	case l.Source == "settings_local" && l.FilePath != "":
+	case (l.Source == "settings_local" || l.Source == "mcp_config" || l.Source == "agent_config") && l.FilePath != "":
 		label += " (" + sanitizeText(l.FilePath) + ")"
 	}
 	return label
@@ -432,6 +627,8 @@ type locateGroup struct {
 // ahead of "other").
 var sourcePriority = map[string]int{
 	"settings_local": 0,
+	"mcp_config":     0,
+	"agent_config":   0,
 	"file_read":      1,
 	"shell_output":   2,
 	"mcp_result":     3,
@@ -538,7 +735,7 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 	fmt.Fprintf(&b, "%s %s\n", st.bold("Tagmark locate"), st.dim(fmt.Sprintf("· %s · offline, nothing left this machine%s", scope, timing)))
 
 	ne := r.NotEvaluated
-	if ne.UnparseableLines > 0 || ne.UnreadableFiles > 0 || ne.UnreadableFolders > 0 || ne.UnreadableSettings || ne.IgnoredSecrets > 0 {
+	if ne.UnparseableLines > 0 || ne.UnreadableFiles > 0 || ne.UnreadableFolders > 0 || ne.UnreadableSettings || ne.UnreadableConfigs > 0 || ne.IgnoredSecrets > 0 {
 		var parts []string
 		if ne.UnparseableLines > 0 {
 			parts = append(parts, plural(ne.UnparseableLines, "unparseable line", "unparseable lines"))
@@ -548,6 +745,9 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 		}
 		if ne.UnreadableSettings {
 			parts = append(parts, "unreadable .claude/settings.local.json")
+		}
+		if ne.UnreadableConfigs > 0 {
+			parts = append(parts, plural(ne.UnreadableConfigs, "unreadable agent/MCP config", "unreadable agent/MCP configs"))
 		}
 		if ne.IgnoredSecrets > 0 {
 			parts = append(parts, plural(ne.IgnoredSecrets, "ignored fingerprint", "ignored fingerprints"))

@@ -100,13 +100,32 @@ func TestBinaryLeaksNoSecretValues(t *testing.T) {
 	if err := os.WriteFile(settingsFile, []byte(settingsContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	mcpFile := filepath.Join(repoWithSettings, ".mcp.json")
+	mcpContent := `{"mcpServers":{"gh":{"command":"npx","args":["-y","@acme/gh"],"env":{"GH_TOKEN":"` + secrets["github_ctx"].Value + `"}}}}`
+	if err := os.WriteFile(mcpFile, []byte(mcpContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codeFile := filepath.Join(repoWithSettings, "deploy.sh")
+	if err := os.WriteFile(codeFile, []byte("export TOKEN="+secrets["github_ctx"].Value+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(work, "codex-sessions")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexFile := filepath.Join(codexDir, "rollout-test.jsonl")
+	codexContent := `{"timestamp":"2026-12-18T10:00:00Z","type":"session_meta","payload":{"id":"c1","cwd":"` + filepath.ToSlash(repoWithSettings) + `"}}` + "\n" +
+		`{"timestamp":"2026-12-18T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"key ` + secrets["linear"].Value + `"}]}}` + "\n"
+	if err := os.WriteFile(codexFile, []byte(codexContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, args := range [][]string{
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings},
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--json"},
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", linearFP},
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", linearFP, "--json"},
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", "all", "--context"},
-		{"scan", "--path", testutil.Projects(), "--repo", repoWithSettings, "--locate", "all", "--context", "--json"},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings, "--json"},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings, "--locate", linearFP},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings, "--locate", linearFP, "--json"},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings, "--locate", "all", "--context"},
+		{"scan", "--path", testutil.Projects(), "--codex-path", codexDir, "--repo", repoWithSettings, "--locate", "all", "--context", "--json"},
 	} {
 		cmd := exec.Command(bin, args...)
 		cmd.Env = env
@@ -132,7 +151,7 @@ func TestBinaryLeaksNoSecretValues(t *testing.T) {
 	// Everything written to disk. The only file expected is the key.
 	var written []string
 	err := filepath.WalkDir(work, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || path == bin || path == settingsFile {
+		if err != nil || d.IsDir() || path == bin || path == settingsFile || path == mcpFile || path == codeFile || path == codexFile {
 			return err
 		}
 		written = append(written, strings.TrimPrefix(path, work))

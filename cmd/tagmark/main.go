@@ -30,13 +30,13 @@ import (
 )
 
 // version is set at release time with -ldflags.
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 const usage = `Usage:
-  tagmark scan [--path DIR] [--repo DIR] [--locate all|FP[,FP...]] [--context]
-               [--include-ignored] [--verbose] [--json]
-                                         report secrets that entered Claude Code sessions
-                                         and local .claude/settings.local.json
+  tagmark scan [--path DIR] [--codex-path DIR] [--repo DIR] [--locate all|FP[,FP...]]
+               [--context] [--include-ignored] [--verbose] [--json]
+                                         report secrets in Claude Code and Codex sessions,
+                                         agent/MCP configs, and context-to-code exposure
   tagmark ignore [FP...] [--reason TEXT] [--remove] [--json]
                                          manage the auditable local ignore list (hashes only)
   tagmark init [--repo DIR] [--api-url URL]
@@ -45,8 +45,9 @@ const usage = `Usage:
   tagmark send                           ship queued session metadata now (hosted beta)
   tagmark version
 
-scan reads the transcripts on this machine (and .claude/settings.local.json in the
-current repo) and works offline. It never prints, stores or sends a secret value.
+scan reads Claude Code and Codex transcripts on this machine, audits local agent/MCP
+configs and guardrails, and checks whether transcript secrets landed in repo files.
+It runs offline and never prints, stores or sends a secret value.
 Use --locate all --context to audit every finding with redacted surrounding lines.
 
 init and send connect to the Tagmark hosted beta (https://tagmark.dev) to plant
@@ -98,19 +99,36 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
-// defaultRoot is where Claude Code keeps transcripts.
+// defaultRoot is where Claude Code keeps transcripts. Returns "" when neither
+// CLAUDE_CONFIG_DIR nor home is known.
 func defaultRoot(home string) string {
 	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
 		return filepath.Join(dir, "projects")
 	}
+	if home == "" {
+		return ""
+	}
 	return filepath.Join(home, ".claude", "projects")
+}
+
+// defaultCodexRoot is where Codex CLI keeps session transcripts. Returns ""
+// when neither CODEX_HOME nor home is known.
+func defaultCodexRoot(home string) string {
+	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+		return filepath.Join(dir, "sessions")
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex", "sessions")
 }
 
 func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tagmark scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	root := fs.String("path", "", "transcripts folder (default ~/.claude/projects)")
-	repoDir := fs.String("repo", ".", "repository to check for .claude/settings.local.json (empty to skip)")
+	root := fs.String("path", "", "Claude Code transcripts folder (default ~/.claude/projects)")
+	codexRoot := fs.String("codex-path", "", "Codex transcripts folder (default ~/.codex/sessions when present)")
+	repoDir := fs.String("repo", ".", "repository to check for agent/MCP configs and context-to-code (empty to skip)")
 	locate := fs.String("locate", "", "show file and line for \"all\" or comma-separated fingerprint prefixes")
 	withContext := fs.Bool("context", false, "include redacted single-line context and safe JWT claims with --locate")
 	includeIgnored := fs.Bool("include-ignored", false, "include fingerprints listed in ignore.toml")
@@ -146,12 +164,34 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	home, _ := os.UserHomeDir()
 	usedDefaultRoot := false
-	if *root == "" {
-		if os.Getenv("CLAUDE_CONFIG_DIR") == "" && home == "" {
-			return fail(fmt.Errorf("cannot find the home directory; pass --path"))
+	explicitPath := *root != ""
+	explicitCodex := *codexRoot != ""
+	if !explicitPath && !explicitCodex {
+		if os.Getenv("CLAUDE_CONFIG_DIR") == "" && os.Getenv("CODEX_HOME") == "" && home == "" {
+			return fail(fmt.Errorf("cannot find the home directory; pass --path or --codex-path"))
 		}
-		*root = defaultRoot(home)
-		usedDefaultRoot = true
+		claudeDef := defaultRoot(home)
+		codexDef := defaultCodexRoot(home)
+		if claudeDef != "" {
+			if _, err := os.Stat(claudeDef); err == nil {
+				*root = claudeDef
+			}
+		}
+		if codexDef != "" {
+			if _, err := os.Stat(codexDef); err == nil {
+				*codexRoot = codexDef
+			}
+		}
+		if *root == "" && *codexRoot == "" {
+			// Neither default directory exists; keep a defined default so the
+			// friendly not-exist message triggers below.
+			if claudeDef != "" {
+				*root = claudeDef
+			} else {
+				*codexRoot = codexDef
+			}
+			usedDefaultRoot = true
+		}
 	}
 	set, err := rules.Default()
 	if err != nil {
@@ -173,21 +213,24 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	opts := scan.Options{
-		Root:           *root,
-		RepoDir:        *repoDir,
-		Key:            key,
-		Rules:          set,
-		Version:        version,
-		Home:           home,
-		Context:        *withContext,
-		Ignore:         ignoreList,
-		IncludeIgnored: *includeIgnored,
+		Root:            *root,
+		CodexRoot:       *codexRoot,
+		RepoDir:         *repoDir,
+		ClaudeConfigDir: os.Getenv("CLAUDE_CONFIG_DIR"),
+		CodexHome:       os.Getenv("CODEX_HOME"),
+		Key:             key,
+		Rules:           set,
+		Version:         version,
+		Home:            home,
+		Context:         *withContext,
+		Ignore:          ignoreList,
+		IncludeIgnored:  *includeIgnored,
 	}
 	if *locate != "" {
 		locRep, err := scan.Locate(ctx, opts, *locate)
 		if err != nil {
 			if usedDefaultRoot && errors.Is(err, os.ErrNotExist) {
-				fmt.Fprintf(stderr, "tagmark scan: %v (no Claude Code transcripts found yet; pass --path DIR if they live elsewhere)\n", err)
+				fmt.Fprintf(stderr, "tagmark scan: %v (no Claude Code or Codex transcripts found yet; pass --path or --codex-path if they live elsewhere)\n", err)
 				return 1
 			}
 			return fail(err)
@@ -205,7 +248,7 @@ func runScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	rep, err := scan.Run(ctx, opts)
 	if err != nil {
 		if usedDefaultRoot && errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "tagmark scan: %v (no Claude Code transcripts found yet; pass --path DIR if they live elsewhere)\n", err)
+			fmt.Fprintf(stderr, "tagmark scan: %v (no Claude Code or Codex transcripts found yet; pass --path or --codex-path if they live elsewhere)\n", err)
 			return 1
 		}
 		return fail(err)

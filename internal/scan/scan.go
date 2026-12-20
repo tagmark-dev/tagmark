@@ -26,8 +26,9 @@ import (
 
 // Options configures Run.
 type Options struct {
-	Root    string
-	Key     fingerprint.Key
+	Root      string
+	CodexRoot string
+	Key       fingerprint.Key
 	Rules   *rules.Set
 	Workers int       // 0 means one per CPU
 	Now     time.Time // zero means time.Now()
@@ -35,8 +36,12 @@ type Options struct {
 	// Home, when set, is shown as "~" in repo names.
 	Home string
 	// RepoDir, when set, checks <RepoDir>/.claude/settings.local.json (or
-	// the enclosing git working tree root) for hardcoded secrets.
+	// the enclosing git working tree root) and repo agent/MCP configs.
 	RepoDir string
+	// ClaudeConfigDir and CodexHome override the default user config
+	// directories (~/.claude and ~/.codex) when set.
+	ClaudeConfigDir string
+	CodexHome       string
 	// Context, when true during Locate, includes a single-line redacted
 	// context snippet around each match and allowlisted JWT structural claims.
 	Context bool
@@ -180,14 +185,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if now.IsZero() {
 		now = start
 	}
-	disc, err := transcript.Discover(opts.Root)
+	disc, _, agentLabel, rootLabel, err := discoverAll(opts)
 	if err != nil {
-		// The error can quote the path, and a path can hold a credential.
-		var pe *fs.PathError
-		if errors.As(err, &pe) {
-			err = pe.Err
-		}
-		return nil, fmt.Errorf("scan: read %s: %w", newRedactor(opts.Rules.NewScanner()).label(opts.Root), err)
+		return nil, fmt.Errorf("scan: %w", err)
 	}
 
 	var jobs []job
@@ -257,16 +257,24 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			uses: make([]int, len(disc.Projects[i].Sessions)), results: make([]int, len(disc.Projects[i].Sessions))}
 	}
 	clean := newRedactor(opts.Rules.NewScanner())
+	notEvalNote := "Sessions already deleted by Claude Code's transcript retention (cleanupPeriodDays, 30 days by default) " +
+		"and sessions on other machines were not evaluated. Whether a secret is still live was not checked."
+	switch agentLabel {
+	case "codex":
+		notEvalNote = "Deleted Codex sessions and sessions on other machines were not evaluated. Whether a secret is still live was not checked."
+	case "claude-code, codex":
+		notEvalNote = "Sessions already deleted by transcript retention (such as Claude Code's 30-day default) " +
+			"and sessions on other machines were not evaluated. Whether a secret is still live was not checked."
+	}
 	rep := &Report{
 		SchemaVersion: SchemaVersion,
 		Tool:          makeToolInfo(opts),
 		Fingerprint:   KeyInfo{Scheme: fingerprint.Scheme, KeyID: opts.Key.ID()},
-		Scanned:       Scanned{Agent: "claude-code", Root: clean.label(opts.Root), Repos: len(disc.Projects), TextUnits: map[string]int{}, ToolCallsWithoutResult: map[string]int{}},
+		Scanned:       Scanned{Agent: agentLabel, Root: clean.label(rootLabel), Repos: len(disc.Projects), TextUnits: map[string]int{}, ToolCallsWithoutResult: map[string]int{}},
 		NotEvaluated: NotEvaluated{
 			UnreadableFolders: disc.Unreadable,
 			SetAsideCopies:    disc.SetAside,
-			Note: "Sessions already deleted by Claude Code's transcript retention (cleanupPeriodDays, 30 days by default) " +
-				"and sessions on other machines were not evaluated. Whether a secret is still live was not checked.",
+			Note:              notEvalNote,
 		},
 		Summary: Summary{Liveness: "not_checked"},
 		Repos:   []Repo{},
@@ -454,6 +462,20 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	rep.Summary.SessionsAffected = affectedAll
 	rep.Summary.SessionsTotal = rep.Scanned.Sessions
 	rep.Summary.SessionsEvaluated = rep.Scanned.Sessions - rep.NotEvaluated.SessionsWithoutText - rep.NotEvaluated.SessionsMissingToolResults
+
+	if opts.RepoDir != "" && len(unique) > 0 {
+		nearMissFPs := make(map[string]string, len(unique))
+		for _, r := range rep.Repos {
+			for _, nm := range r.NearMisses {
+				nearMissFPs[nm.Fingerprint] = nm.Type
+			}
+		}
+		c2c, err := scanContextToCode(ctx, opts, nearMissFPs, clean)
+		if err != nil {
+			return nil, err
+		}
+		rep.ContextToCode = c2c
+	}
 	if opts.RepoDir != "" {
 		rep.LocalSettings = scanLocalSettings(opts, now, clean)
 		if rep.LocalSettings != nil && activeIgnore != nil && len(rep.LocalSettings.NearMisses) > 0 {
@@ -471,6 +493,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 	}
+	rep.Posture = scanPosture(opts, now, clean, activeIgnore, keyID, recordIgnored)
 	if len(ignoredByFP) > 0 {
 		rep.Ignored = make([]IgnoredFinding, 0, len(ignoredByFP))
 		for fp, acc := range ignoredByFP {
@@ -491,6 +514,48 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	rep.Scanned.DurationMS = time.Since(start).Milliseconds()
 	return rep, nil
+}
+
+// discoverAll combines Claude Code transcripts (opts.Root) and Codex
+// transcripts (opts.CodexRoot). At least one root must be provided.
+func discoverAll(opts Options) (disc transcript.Discovery, claudeProjects int, agentLabel, rootLabel string, err error) {
+	if opts.Root == "" && opts.CodexRoot == "" {
+		return disc, 0, "", "", fmt.Errorf("no transcript root specified")
+	}
+	var agents []string
+	var roots []string
+	if opts.Root != "" {
+		d, err := transcript.Discover(opts.Root)
+		if err != nil {
+			var pe *fs.PathError
+			if errors.As(err, &pe) {
+				err = pe.Err
+			}
+			return disc, 0, "", "", fmt.Errorf("read %s: %w", newRedactor(opts.Rules.NewScanner()).label(opts.Root), err)
+		}
+		disc.Projects = append(disc.Projects, d.Projects...)
+		disc.SetAside += d.SetAside
+		disc.Unreadable += d.Unreadable
+		claudeProjects = len(d.Projects)
+		agents = append(agents, "claude-code")
+		roots = append(roots, opts.Root)
+	}
+	if opts.CodexRoot != "" {
+		d, err := transcript.DiscoverCodex(opts.CodexRoot)
+		if err != nil {
+			var pe *fs.PathError
+			if errors.As(err, &pe) {
+				err = pe.Err
+			}
+			return disc, 0, "", "", fmt.Errorf("read %s: %w", newRedactor(opts.Rules.NewScanner()).label(opts.CodexRoot), err)
+		}
+		disc.Projects = append(disc.Projects, d.Projects...)
+		disc.SetAside += d.SetAside
+		disc.Unreadable += d.Unreadable
+		agents = append(agents, "codex")
+		roots = append(roots, opts.CodexRoot)
+	}
+	return disc, claudeProjects, strings.Join(agents, ", "), strings.Join(roots, ", "), nil
 }
 
 // scanFile scans one transcript. pathOK caches, per worker, whether a file

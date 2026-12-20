@@ -12,12 +12,12 @@ A safety net. It tells you when context your AI coding agents sent out has been 
 | --- | --- | --- |
 | Provider breach | An attacker copies requests at an inference provider's front door | Prompt canary used outside, after the session |
 | Reseller or router logging | A cheap reseller logs prompts and passes them on | Prompt canary or route probe used outside; route identified |
-| Scraping of URLs in prompts | A provider fetches URLs from prompts days later | URL canary fetched from a non-provider-tool source |
-| Leaky MCP server, plugin or web tool | A community MCP server forwards what it receives | Prompt canary used outside; likely path on the leak card |
+| Scraping of URLs in prompts | A provider or downstream log scraper fetches URLs from prompts days later | URL canary fetched from a non-provider-tool source |
+| Compromised or leaky MCP server | A local or remote MCP server reads workspace files or exposes session inventory | Configured MCP servers are inventoried per session for 90-day blast-radius scoping; workspace decoys catch local file exfiltration (v1) |
 | Prompt injection or malicious tool reading files | A tool reads a decoy file and sends it out | Workspace decoy used outside (v1) |
 | Secrets entering agent context | An agent reads `.env` or prints a token | Near miss, from transcripts (`tagmark scan`) or hooks (v1) |
-| Secrets saved in local agent settings | Clicking "always allow" writes a token into `.claude/settings.local.json` | Local settings check in `tagmark scan` (separate from transcript near misses) |
-| Context to code | A secret from context ends up in a committed file | Near-miss fingerprint matched in a repo file or commit (v1) |
+| Secrets saved in local agent or MCP configs | Clicking "always allow" writes a token into `.claude/settings.local.json`, or plaintext keys sit in `.mcp.json`, `~/.claude.json`, or `config.toml` | Local settings & agent/MCP config posture check in `tagmark scan` (separate from transcript near misses) |
+| Context to code | A secret from agent context ends up in a repository file | Near-miss fingerprint correlation against the repository working tree in `tagmark scan` (with `.git/index` tracking status) |
 | Broken setup | A hook stops running after an agent update | Machine shows as uncovered; challenge canaries fail (v1) |
 
 ## Out of scope

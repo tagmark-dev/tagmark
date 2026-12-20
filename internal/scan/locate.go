@@ -2,9 +2,7 @@ package scan
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -46,6 +44,7 @@ type LocateNotEvaluated struct {
 	UnreadableFiles    int  `json:"unreadable_files"`
 	UnreadableFolders  int  `json:"unreadable_folders"`
 	UnreadableSettings bool `json:"unreadable_settings,omitempty"`
+	UnreadableConfigs  int  `json:"unreadable_configs,omitempty"`
 	IgnoredSecrets     int  `json:"ignored_secrets,omitempty"`
 }
 
@@ -203,13 +202,9 @@ func Locate(ctx context.Context, opts Options, query string) (*LocateReport, err
 		normalizedQuery = strings.Join(prefixes, ",")
 	}
 
-	disc, err := transcript.Discover(opts.Root)
+	disc, claudeProjects, _, _, err := discoverAll(opts)
 	if err != nil {
-		var pe *fs.PathError
-		if errors.As(err, &pe) {
-			err = pe.Err
-		}
-		return nil, fmt.Errorf("locate: read %s: %w", newRedactor(opts.Rules.NewScanner()).label(opts.Root), err)
+		return nil, fmt.Errorf("locate: %w", err)
 	}
 
 	type ljob struct {
@@ -364,11 +359,15 @@ func Locate(ctx context.Context, opts Options, query string) (*LocateReport, err
 			continue
 		}
 		safeFolder := ""
-		if p.Folder != "" {
+		if pi < claudeProjects && p.Folder != "" {
 			safeFolder = clean.folder(p.Folder, projCWDs[pi])
 		}
 		for _, rl := range projLocs[pi] {
-			rl.loc.File = redactProjectFilePath(rl.loc.File, opts.Root, safeRoot, p.Folder, safeFolder, opts.Home, clean)
+			if pi < claudeProjects {
+				rl.loc.File = redactProjectFilePath(rl.loc.File, opts.Root, safeRoot, p.Folder, safeFolder, opts.Home, clean)
+			} else {
+				rl.loc.File = clean.label(tilde(rl.loc.File, opts.Home))
+			}
 			rl.loc.SessionID = clean.label(rl.loc.SessionID)
 			rl.loc.MCPServer = clean.label(rl.loc.MCPServer)
 			if rl.loc.Claims != "" {
@@ -382,6 +381,15 @@ func Locate(ctx context.Context, opts Options, query string) (*LocateReport, err
 		settingsLocs, unreadable := locateLocalSettings(opts, filter, now, opts.Rules.NewScanner(), clean)
 		notEval.UnreadableSettings = unreadable
 		for _, rl := range settingsLocs {
+			if rl.loc.Claims != "" {
+				rl.loc.Claims = clean.label(rl.loc.Claims)
+			}
+			mergeOne(rl)
+		}
+	}
+	if postureLocs, unreadableConfigs := locatePostureConfigs(opts, filter, now, opts.Rules.NewScanner(), clean); len(postureLocs) > 0 || unreadableConfigs > 0 {
+		notEval.UnreadableConfigs = unreadableConfigs
+		for _, rl := range postureLocs {
 			if rl.loc.Claims != "" {
 				rl.loc.Claims = clean.label(rl.loc.Claims)
 			}

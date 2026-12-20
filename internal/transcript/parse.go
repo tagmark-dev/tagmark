@@ -164,6 +164,9 @@ func (p *parser) line(raw []byte, st *FileStats) bool {
 	if cwd, _ := obj["cwd"].(string); cwd != "" {
 		st.Cwd = cwd
 	}
+	if p.codexLine(obj, st) {
+		return true
+	}
 
 	if msg, ok := obj["message"].(map[string]any); ok {
 		role, _ := msg["role"].(string)

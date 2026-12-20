@@ -2,7 +2,7 @@
 
 **Find out which real secrets entered your AI coding agents' context — and when context escapes.**
 
-Tagmark is an open-source client for developers and teams using AI coding agents (starting with Claude Code). Run `tagmark scan` offline to see which real credentials entered your agent sessions or ended up hardcoded in `.claude/settings.local.json` — without ever printing, storing, or transmitting a secret value.
+Tagmark is an open-source client for developers and teams using AI coding agents (Claude Code and Codex). Run `tagmark scan` offline to see which real credentials entered your agent sessions, audit local MCP/agent configs and guardrail posture, and catch transcript secrets that landed in repo files — without ever printing, storing, or transmitting a secret value.
 
 ## Install
 
@@ -24,7 +24,7 @@ Download prebuilt binaries and SHA-256 checksums for macOS, Linux, and Windows f
 
 ## `tagmark scan`
 
-`tagmark scan` reads the session transcripts Claude Code already stores on your machine (`~/.claude/projects/**/*.jsonl`, or `$CLAUDE_CONFIG_DIR/projects`), plus `.claude/settings.local.json` in the current repo if present.
+`tagmark scan` reads the session transcripts Claude Code (`~/.claude/projects/**/*.jsonl`, or `$CLAUDE_CONFIG_DIR/projects`) and Codex (`~/.codex/sessions/**/*.jsonl`, or `$CODEX_HOME/sessions`) already store on your machine, checks `.claude/settings.local.json`, audits local agent/MCP configs (`.mcp.json`, `~/.claude.json`, `.claude/settings.json`, `~/.claude/settings.json`, `.codex/config.toml`, `~/.codex/config.toml`), and flags transcript secrets that also appear in your repo's working tree.
 
 Anything in a session transcript has already been sent to the model provider (and to any tool or MCP server that saw it). Anything hardcoded in `.claude/settings.local.json` — such as tokens captured when approving a `Bash(...)` command — sits in your repository folder and leaks if that file is ever tracked in git.
 
@@ -85,10 +85,10 @@ tagmark scan --include-ignored         # bypass ignore.toml for a full audit
 tagmark scan --json
 tagmark scan --verbose
 
-# Scan a custom transcripts directory or a specific repo's .claude/settings.local.json:
-tagmark scan --path /path/to/projects --repo /path/to/repo
+# Scan custom Claude Code or Codex transcript directories, or a specific repo:
+tagmark scan --path /path/to/claude/projects --codex-path /path/to/codex/sessions --repo /path/to/repo
 
-# Skip the local settings check:
+# Skip repo-level config, posture, and context-to-code checks (user-level configs still run):
 tagmark scan --repo ""
 ```
 
@@ -120,8 +120,8 @@ Tagmark's guarantees are enforced by automated tests you can run yourself (`go t
 | --- | --- | --- |
 | **License / Price** | Apache 2.0, free forever | Waitlist open at [tagmark.dev](https://tagmark.dev) |
 | **Runs** | 100% offline on your machine | Lightweight local hooks + hosted canary listeners |
-| **Detects** | Real secrets in Claude Code transcripts and `.claude/settings.local.json` | Active external use of per-session canaries (provider leaks, reseller/router logging, leaky MCP tools) + CI route probes |
-| **Leaves your machine** | Nothing | Metadata only (session ID, repo, route, canary ID) — never prompts, code, or secret values |
+| **Detects** | Real secrets in agent transcripts and configs, plus agent posture & context-to-code exposure | Active external use of per-session canaries (provider leaks, reseller/router logging, downstream scrapers), CI route probes, and 90-day route & MCP blast-radius inventory |
+| **Leaves your machine** | Nothing | Metadata only (session ID, repo, stripped route, MCP server identities, canary ID) — never prompts, code, or secret values |
 
 See [docs/threat-model.md](docs/threat-model.md) for the exact threat model and data-flow table.
 

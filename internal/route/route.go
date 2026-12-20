@@ -269,10 +269,14 @@ var (
 	pkgFlags  = map[string]bool{"-p": true, "--package": true, "--from": true}
 )
 
-// stdioIdentity names a stdio server: the package a known runner launches,
+// StdioIdentity names a stdio server: the package a known runner launches,
 // otherwise just the program's name. Arguments can hold credentials, so an
 // argument is used only when it is in the package position and looks like a
 // package name; anything unexpected falls back to the program name.
+func StdioIdentity(command string, args []string) (pkg, version string) {
+	return stdioIdentity(command, args)
+}
+
 func stdioIdentity(command string, args []string) (pkg, version string) {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(command)), ".exe")
 	base = strings.TrimSuffix(base, ".cmd")
