@@ -3,6 +3,7 @@ package scan_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,9 +309,23 @@ token = "` + ghToken + `"
 	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte(codexToml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// 3. ~/.claude.json with user + local project MCP servers.
-	claudeJSON := `{"mcpServers":{"user-srv":{"command":"node","args":["s.js"]}},"projects":{"` + repo + `":{"mcpServers":{"local-srv":{"url":"https://mcp.local.example/v1"}}}}}`
-	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
+	// 3. ~/.claude.json with user + local project MCP servers (JSON-encoded so Windows backslashes are escaped).
+	claudeDoc, err := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"user-srv": map[string]any{"command": "node", "args": []string{"s.js"}},
+		},
+		"projects": map[string]any{
+			repo: map[string]any{
+				"mcpServers": map[string]any{
+					"local-srv": map[string]any{"url": "https://mcp.local.example/v1"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), claudeDoc, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// 4. Malformed ~/.claude/settings.json -> sandbox-credential-masking must be not_evaluated (not missing).
