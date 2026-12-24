@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -134,10 +136,14 @@ func short(fp string) string {
 	return fp
 }
 
-// writeTable writes aligned rows with two-space column gaps and optional
-// per-column stylers, computing widths on plain text so ANSI codes never
-// disturb alignment.
+// writeTable writes aligned rows indented by two spaces with two-space column
+// gaps and optional per-column stylers, computing widths on plain text so ANSI
+// codes never disturb alignment.
 func writeTable(b *strings.Builder, rows [][]string, colStyles []func(string) string) {
+	writeTableIndent(b, "  ", rows, colStyles)
+}
+
+func writeTableIndent(b *strings.Builder, indent string, rows [][]string, colStyles []func(string) string) {
 	if len(rows) == 0 {
 		return
 	}
@@ -151,7 +157,7 @@ func writeTable(b *strings.Builder, rows [][]string, colStyles []func(string) st
 		}
 	}
 	for _, r := range rows {
-		b.WriteString("  ")
+		b.WriteString(indent)
 		// Trim trailing empty cells so lines don't end with dangling spaces.
 		last := len(r) - 1
 		for last > 0 && r[last] == "" {
@@ -234,7 +240,7 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 		notEvalParts = append(notEvalParts, plural(ne.IgnoredSecrets, "ignored fingerprint", "ignored fingerprints"))
 	}
 	notEvalParts = append(notEvalParts, "sessions deleted by retention", "other machines")
-	b.WriteString(st.dim("Not evaluated: "+wrapWords(strings.Join(notEvalParts, ", "), 80, "  ")) + "\n")
+	b.WriteString(st.dim("Not evaluated: "+wrapWords(strings.Join(notEvalParts, ", "), 65, 78, "  ")) + "\n")
 
 	if s.Sessions > 0 && 2*(ne.SessionsWithoutText+ne.SessionsMissingToolResults) > s.Sessions {
 		b.WriteString(st.redBold("Warning:") + " no typed input, tool call or tool result was recognised in most sessions. The transcript format\n" +
@@ -265,7 +271,7 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 			plural(sum.Ignored, "ignored fingerprint", "ignored fingerprints"))) + "\n")
 	}
 
-	findingStyles := []func(string) string{st.amber, st.bold, nil, st.dim, st.dim}
+	findingStyles := []func(string) string{st.dim, st.bold, nil, st.dim, st.dim}
 	quiet, quietSessions := 0, 0
 	for _, repo := range r.Repos {
 		if len(repo.NearMisses) == 0 {
@@ -293,7 +299,7 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 		}
 		writeTable(&b, rows, findingStyles)
 		if repo.Fix != nil {
-			fmt.Fprintf(&b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(repo.Fix.Text, 84, "       "))
+			fmt.Fprintf(&b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(repo.Fix.Text, 73, 73, "       "))
 		}
 	}
 	if quiet > 0 && sum.UniqueSecrets > 0 {
@@ -388,9 +394,9 @@ func writeLocalSettings(b *strings.Builder, ls *scan.SettingsReport, st styler) 
 				plural(f.Occurrences, "match", "matches"),
 			})
 		}
-		writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.dim})
+		writeTable(b, rows, []func(string) string{st.dim, st.bold, nil, st.dim})
 		if ls.Fix != nil {
-			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(ls.Fix.Text, 84, "       "))
+			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(ls.Fix.Text, 73, 73, "       "))
 		}
 	} else if ls.Unparseable {
 		fmt.Fprintf(b, "\n%s%s\n  %s\n", st.bold("Local Claude settings ("+safePath+")"), gitNote,
@@ -438,9 +444,9 @@ func writeContextToCode(b *strings.Builder, c2c *scan.ContextToCodeReport, st st
 				gitLabel,
 			})
 		}
-		writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.redBold})
+		writeTable(b, rows, []func(string) string{st.dim, st.bold, nil, st.redBold})
 		if c2c.Fix != nil {
-			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(c2c.Fix.Text, 84, "       "))
+			fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(c2c.Fix.Text, 73, 73, "       "))
 		}
 	} else {
 		fmt.Fprintf(b, "\n%s\n", st.bold("Context to code ("+safeRepo+")"))
@@ -468,6 +474,7 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 	b.WriteByte('\n')
 
 	// Plaintext secrets in MCP & agent config files.
+	wroteSubsection := false
 	for _, cf := range p.ConfigSecrets {
 		safePath := sanitizeText(cf.Path)
 		gitNote := ""
@@ -480,11 +487,18 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 			gitNote = " " + st.amber("· git: tracking status not evaluated")
 		}
 		if cf.Unreadable {
+			if wroteSubsection {
+				b.WriteByte('\n')
+			}
 			fmt.Fprintf(b, "  %s%s  %s\n", st.bold(safePath), gitNote, st.dim("not evaluated (unreadable)"))
+			wroteSubsection = true
 			continue
 		}
 		if len(cf.NearMisses) > 0 {
-			fmt.Fprintf(b, "  %s    %s%s\n", st.bold(safePath), st.amberBold(plural(len(cf.NearMisses), "plaintext secret", "plaintext secrets")), gitNote)
+			if wroteSubsection {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(b, "  %s    %s%s\n", st.bold(safePath), st.redBold(plural(len(cf.NearMisses), "plaintext secret", "plaintext secrets")), gitNote)
 			if cf.Unparseable {
 				b.WriteString("    " + st.amber("Note: file is not valid syntax; scanned raw lines.") + "\n")
 			}
@@ -505,11 +519,19 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 					plural(f.Occurrences, "match", "matches"),
 				})
 			}
-			writeTable(b, rows, []func(string) string{st.amber, st.bold, nil, st.dim})
+			writeTableIndent(b, "    ", rows, []func(string) string{st.dim, st.bold, nil, st.dim})
+			wroteSubsection = true
 		} else if cf.Unparseable {
+			if wroteSubsection {
+				b.WriteByte('\n')
+			}
 			fmt.Fprintf(b, "  %s%s  %s\n", st.bold(safePath), gitNote, st.dim("not evaluated as structured syntax (invalid format; no secrets matched in raw lines)"))
+			wroteSubsection = true
 		}
 		if len(cf.PublicByDesign) > 0 {
+			if wroteSubsection {
+				b.WriteByte('\n')
+			}
 			fmt.Fprintf(b, "  %s %s\n", st.bold(safePath), st.dim("· public by design (not near misses)"))
 			rows := make([][]string, 0, len(cf.PublicByDesign))
 			for _, f := range cf.PublicByDesign {
@@ -519,12 +541,16 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 				}
 				rows = append(rows, []string{short(f.Fingerprint), f.Type, strings.Join(cleanKeys, ", ")})
 			}
-			writeTable(b, rows, []func(string) string{st.dim, nil, st.dim})
+			writeTableIndent(b, "    ", rows, []func(string) string{st.dim, nil, st.dim})
+			wroteSubsection = true
 		}
 	}
 
 	// MCP servers inventory.
 	if len(p.MCPServers) > 0 {
+		if wroteSubsection {
+			b.WriteByte('\n')
+		}
 		fmt.Fprintf(b, "  %s\n", st.bold(fmt.Sprintf("Configured MCP servers (%d)", len(p.MCPServers))))
 		rows := make([][]string, 0, len(p.MCPServers))
 		for _, m := range p.MCPServers {
@@ -547,11 +573,15 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 				flag,
 			})
 		}
-		writeTable(b, rows, []func(string) string{st.bold, st.dim, st.dim, nil, st.amberBold})
+		writeTableIndent(b, "    ", rows, []func(string) string{st.bold, st.dim, st.dim, nil, st.redBold})
+		wroteSubsection = true
 	}
 
 	// Custom model routes.
 	if len(p.Routes) > 0 {
+		if wroteSubsection {
+			b.WriteByte('\n')
+		}
 		fmt.Fprintf(b, "  %s\n", st.bold(fmt.Sprintf("Configured custom model routes (%d)", len(p.Routes))))
 		rows := make([][]string, 0, len(p.Routes))
 		for _, rt := range p.Routes {
@@ -562,11 +592,16 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 				sanitizeText(rt.Scope),
 			})
 		}
-		writeTable(b, rows, []func(string) string{st.dim, st.bold, nil, st.dim})
+		writeTableIndent(b, "    ", rows, []func(string) string{st.dim, st.bold, nil, st.dim})
+		wroteSubsection = true
 	}
 
 	// Guardrail posture checks.
 	if len(p.Guardrails) > 0 {
+		if wroteSubsection {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(b, "  %s\n", st.bold(fmt.Sprintf("Guardrails (%d)", len(p.Guardrails))))
 		rows := make([][]string, 0, len(p.Guardrails))
 		for _, g := range p.Guardrails {
 			rows = append(rows, []string{g.ID, g.Status, sanitizeText(g.Detail)})
@@ -577,11 +612,15 @@ func writePosture(b *strings.Builder, p *scan.PostureReport, st styler) {
 			}
 			return st.amber(s)
 		}
-		writeTable(b, rows, []func(string) string{st.bold, statusStyle, st.dim})
+		writeTableIndent(b, "    ", rows, []func(string) string{st.bold, statusStyle, st.dim})
+		wroteSubsection = true
 	}
 
+	if len(p.Fixes) > 0 && wroteSubsection {
+		b.WriteByte('\n')
+	}
 	for _, fix := range p.Fixes {
-		fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(fix.Text, 84, "       "))
+		fmt.Fprintf(b, "  %s %s\n", st.cyanBold("Fix:"), wrapWords(fix.Text, 73, 73, "       "))
 	}
 	if len(p.NotEvaluated) > 0 {
 		fmt.Fprintf(b, "  %s\n", st.dim("Posture not evaluated: "+strings.Join(p.NotEvaluated, ", ")))
@@ -848,7 +887,7 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 		}
 		for i, l := range shown {
 			src := locateSource(l)
-			place := sanitizeText(l.File)
+			place := compactLocatePath(sanitizeText(l.File))
 			base := path.Base(strings.ReplaceAll(l.File, "\\", "/"))
 			if l.Line > 0 {
 				place = fmt.Sprintf("%s:%d", place, l.Line)
@@ -865,9 +904,14 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 			if len(meta) > 0 {
 				tail = "  " + st.dim(strings.Join(meta, "  "))
 			}
-			fmt.Fprintf(&b, "  %s %s  %s%s\n",
+			pad := ""
+			if extra := srcWidth - len([]rune(src)); extra > 0 {
+				pad = strings.Repeat(" ", extra)
+			}
+			fmt.Fprintf(&b, "  %s %s%s  %s%s\n",
 				st.dim(fmt.Sprintf("%d.", i+1)),
-				padRight(src, srcWidth),
+				st.bold(src),
+				pad,
 				place,
 				tail)
 			if l.Context != "" {
@@ -955,10 +999,39 @@ func IgnoreText(w io.Writer, list *scan.IgnoreList, ignorePath string) error {
 		}
 		rows = append(rows, []string{e.Fingerprint, added, reason})
 	}
-	writeTable(&b, rows, []func(string) string{st.amber, st.dim, nil})
+	writeTable(&b, rows, []func(string) string{st.bold, st.dim, nil})
 	b.WriteString("\n" + st.dim("Bypass during a scan with 'tagmark scan --include-ignored', or remove with 'tagmark ignore --remove <fingerprint>'.") + "\n")
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// compactLocatePath shortens $HOME to ~ and collapses deep Claude/Codex
+// transcript folders in terminal locate output so lines stay scannable in
+// 80–100 column panes. JSON output always keeps the full path.
+func compactLocatePath(p string) string {
+	norm := strings.ReplaceAll(p, "\\", "/")
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homeSlash := filepath.ToSlash(home)
+		if strings.HasPrefix(norm, homeSlash+"/") {
+			norm = "~" + norm[len(homeSlash):]
+		}
+	}
+	if len([]rune(norm)) <= 48 {
+		return norm
+	}
+	for _, marker := range []string{"/.claude/projects/", "/.codex/sessions/"} {
+		if idx := strings.Index(norm, marker); idx >= 0 {
+			prefix := norm[:idx+len("/.claude")]
+			if strings.HasPrefix(marker, "/.codex") {
+				prefix = norm[:idx+len("/.codex")]
+			}
+			base := path.Base(norm)
+			if base != "" && base != "." && base != "/" {
+				return prefix + "/.../" + base
+			}
+		}
+	}
+	return norm
 }
 
 // unanswered lists the tools whose calls most often have no recognised

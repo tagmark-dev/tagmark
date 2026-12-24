@@ -603,3 +603,80 @@ func TestLocalSettingsReport(t *testing.T) {
 		t.Error("ANSI escape leaked when NO_COLOR=1")
 	}
 }
+
+func TestPostureGroupingAndSemanticColors(t *testing.T) {
+	rep := &scan.Report{
+		Fingerprint: scan.KeyInfo{KeyID: "0eea2f5c"},
+		Scanned:     scan.Scanned{Agent: "claude-code", Sessions: 2, Repos: 1},
+		Summary:     scan.Summary{SessionsEvaluated: 2, SessionsTotal: 2},
+		Posture: &scan.PostureReport{
+			FilesChecked: []string{".mcp.json", ".claude/settings.json"},
+			MCPServers: []scan.PostureMCP{
+				{Name: "linear", Kind: "stdio", Scope: "project", Package: "@acme/linear-mcp", Version: "1.2", HasPlaintextSecret: true},
+			},
+			Guardrails: []scan.GuardrailCheck{
+				{ID: "env-deny-rules", Status: "missing", Detail: "no .env read deny rule"},
+				{ID: "sandbox-credential-masking", Status: "configured", Detail: "enabled in ~/.claude/settings.json"},
+			},
+		},
+	}
+
+	// Plain output: Guardrails must have its own heading, blank line separation
+	// after MCP servers, and 4-space indented rows under both subheadings.
+	plain := render(t, report.Text, rep)
+	wantSection := "  Configured MCP servers (1)\n    linear  stdio  project  @acme/linear-mcp@1.2  plaintext secret in config\n\n  Guardrails (2)\n    env-deny-rules"
+	if !strings.Contains(plain, wantSection) {
+		t.Errorf("posture subsections not cleanly separated and indented:\n%s", plain)
+	}
+
+	// Color output: plaintext secret in config uses redBold (1;31), missing
+	// guardrail uses amber (33), configured guardrail uses dim (2), and never
+	// emits green (32).
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("CLICOLOR_FORCE", "1")
+	t.Setenv("NO_COLOR", "")
+	colored := render(t, report.Text, rep)
+	if !strings.Contains(colored, "\x1b[1;31mplaintext secret in config\x1b[0m") {
+		t.Errorf("expected redBold for plaintext secret in config:\n%q", colored)
+	}
+	if !strings.Contains(colored, "\x1b[33mmissing\x1b[0m") {
+		t.Errorf("expected amber for missing guardrail:\n%q", colored)
+	}
+	if !strings.Contains(colored, "\x1b[2mconfigured\x1b[0m") {
+		t.Errorf("expected dim for configured guardrail:\n%q", colored)
+	}
+	if strings.Contains(colored, "\x1b[32m") || strings.Contains(colored, "\x1b[1;32m") {
+		t.Errorf("report emitted green ANSI code (Rule 5 violation):\n%q", colored)
+	}
+
+	// Locate output compacts deep ~/.claude/projects paths and styles [REDACTED]
+	// with cyanBold (1;36) rather than warning amber.
+	var locBuf bytes.Buffer
+	err := report.LocateText(&locBuf, &scan.LocateReport{
+		Query:          "all",
+		All:            true,
+		IncludeContext: true,
+		Fingerprint:    scan.KeyInfo{KeyID: "0eea2f5c"},
+		Matched:        []string{"df44df0a00000000"},
+		Locations: []scan.Location{{
+			Fingerprint: "df44df0a00000000",
+			Type:        "linear-api-key",
+			File:        "~/.claude/projects/-Users-dev-work-payments-service/6893215c.jsonl",
+			Line:        801,
+			Source:      "file_read",
+			FilePath:    ".env",
+			Context:     "LINEAR_API_KEY=[REDACTED]",
+			Occurrences: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	locOut := locBuf.String()
+	if !strings.Contains(locOut, "~/.claude/.../6893215c.jsonl:801") {
+		t.Errorf("expected compacted transcript path in LocateText:\n%s", locOut)
+	}
+	if !strings.Contains(locOut, "\x1b[1;36m[REDACTED]\x1b[0m") {
+		t.Errorf("expected cyanBold [REDACTED] badge in LocateText:\n%q", locOut)
+	}
+}
