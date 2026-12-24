@@ -47,12 +47,13 @@ func (s styler) cyanBold(text string) string  { return s.wrap("1;36", text) }
 func (s styler) redBold(text string) string   { return s.wrap("1;31", text) }
 
 // highlightRedacted emphasizes [REDACTED] placeholders inside a context snippet
-// when color is enabled.
+// when color is enabled, using cyanBold (active redaction confirmation, distinct
+// from warning amber or critical red).
 func (s styler) highlightRedacted(snippet string) string {
 	if !s.color || !strings.Contains(snippet, "[REDACTED]") {
 		return snippet
 	}
-	return strings.ReplaceAll(snippet, "[REDACTED]", s.amberBold("[REDACTED]"))
+	return strings.ReplaceAll(snippet, "[REDACTED]", s.cyanBold("[REDACTED]"))
 }
 
 // padRight pads plain text to visible width (in runes) with trailing spaces.
@@ -65,14 +66,14 @@ func padRight(plain string, width int) string {
 	return plain + strings.Repeat(" ", width-n)
 }
 
-// wrapWords wraps plain text at width runes, indenting continuation lines with
-// contIndent. Existing line breaks are preserved.
-func wrapWords(text string, firstWidth int, contIndent string) string {
+// wrapWords wraps plain text at firstWidth runes on the first line and
+// contWidth runes on continuation lines, indenting continuation lines with
+// contIndent.
+func wrapWords(text string, firstWidth, contWidth int, contIndent string) string {
 	if firstWidth <= 0 || len([]rune(text)) <= firstWidth {
 		return text
 	}
-	contWidth := firstWidth
-	if w := firstWidth; w < 20 {
+	if contWidth < 20 {
 		contWidth = 20
 	}
 	words := strings.Fields(text)
