@@ -66,10 +66,32 @@ var sourceLabel = map[string]string{
 	"other":          "other",
 }
 
+// SanitizeText replaces ASCII C0, DEL, 8-bit C1 control characters (U+0080..U+009F),
+// and Unicode Bidi override/isolate controls with spaces so untrusted names or
+// bundle strings cannot inject terminal escape sequences or spoof display order.
+func SanitizeText(s string) string {
+	return sanitizeText(s)
+}
+
+func isUnsafeTerminalRune(r rune) bool {
+	if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r == 0x061c, r == 0x200e, r == 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	}
+	return false
+}
+
 func sanitizeText(s string) string {
 	dirty := false
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if isUnsafeTerminalRune(r) {
 			dirty = true
 			break
 		}
@@ -79,11 +101,11 @@ func sanitizeText(s string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
+	for _, r := range s {
+		if isUnsafeTerminalRune(r) {
 			b.WriteByte(' ')
 		} else {
-			b.WriteByte(s[i])
+			b.WriteRune(r)
 		}
 	}
 	return b.String()

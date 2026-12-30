@@ -886,7 +886,14 @@ func TestDependencies(t *testing.T) {
 		t.Fatalf("go list: %v", err)
 	}
 	const module = "github.com/tagmark-dev/tagmark"
-	mayUseNetwork := map[string]bool{module + "/internal/sender": true, module + "/cmd/tagmark": true}
+	// Only internal/sender, internal/watchproxy (loopback-only CONNECT proxy),
+	// and cmd/tagmark may reach network I/O packages. net/netip is pure value-type
+	// IP/CIDR parsing with no socket, listener, or DNS capability.
+	mayUseNetwork := map[string]bool{
+		module + "/internal/sender":     true,
+		module + "/internal/watchproxy": true,
+		module + "/cmd/tagmark":         true,
+	}
 	checked := 0
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		pkg, deps, _ := strings.Cut(line, "|")
@@ -894,15 +901,21 @@ func TestDependencies(t *testing.T) {
 		for _, dep := range strings.Split(deps, ",") {
 			switch {
 			case dep == "":
+			case dep == "net/netip":
+				// Pure value-type IP/CIDR parser; cannot open sockets or do DNS.
 			case dep == "net" || strings.HasPrefix(dep, "net/"):
 				if !mayUseNetwork[pkg] {
-					t.Errorf("%s can reach the network (%s); only internal/sender may", pkg, dep)
+					t.Errorf("%s can reach the network (%s); only internal/sender and internal/watchproxy may", pkg, dep)
 				}
 			case strings.HasPrefix(dep, module+"/internal/testutil"):
 				t.Errorf("%s imports the test helper package", pkg)
 			case dep == module+"/internal/sender":
-				if !mayUseNetwork[pkg] {
+				if pkg != module+"/cmd/tagmark" {
 					t.Errorf("%s imports the sender; only cmd/tagmark may", pkg)
+				}
+			case dep == module+"/internal/watchproxy":
+				if pkg != module+"/cmd/tagmark" {
+					t.Errorf("%s imports watchproxy; only cmd/tagmark may", pkg)
 				}
 			case dep == module || strings.HasPrefix(dep, module+"/"):
 			case dep == "github.com/BurntSushi/toml" || strings.HasPrefix(dep, "github.com/BurntSushi/toml/"):
@@ -913,13 +926,283 @@ func TestDependencies(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"hook", "scan", "transcript", "rules", "setup", "state", "route"} {
+	for _, want := range []string{"hook", "scan", "transcript", "rules", "setup", "state", "route", "clientaudit", "clientwatch", "watchproxy"} {
 		if !strings.Contains(string(out), module+"/internal/"+want+"|") {
 			t.Errorf("internal/%s was not checked", want)
 		}
 	}
-	if checked < 8 {
+	if checked < 11 {
 		t.Errorf("only %d packages checked", checked)
+	}
+}
+
+func TestClientAuditCommandEndToEnd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TAGMARK_HOME", home)
+	ctx := context.Background()
+	secrets := testutil.Secrets(t)
+	ghSecret := secrets["github_ctx"].Value
+	secretFragLower := strings.ToLower(ghSecret[8:24])
+
+	// Invalid subcommand, invalid --fail-on, unknown --client, empty --path, and
+	// conflicting --update-baseline + --fail-on all return exit code 2.
+	var out, errOut bytes.Buffer
+	for _, badArgs := range [][]string{
+		{"client"},
+		{"client", "nope"},
+		{"client", "audit", "--fail-on", "critical"},
+		{"client", "audit", "--client", "claude-desktp"},
+		{"client", "audit", "--client", ","},
+		{"client", "audit", "--path", ""},
+		{"client", "audit", "--update-baseline", "--fail-on", "high"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := run(ctx, badArgs, &out, &errOut); code != 2 {
+			t.Errorf("%v exited %d, want 2 (stderr=%q)", badArgs, code, errOut.String())
+		}
+	}
+
+	// Build a custom CLI package directory containing a secret in its path and URL
+	// to verify Rule 1 redaction (including ClientID and directory names!) + lifecycle.
+	pkgDir := filepath.Join(t.TempDir(), "pkg-"+ghSecret)
+	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"test-cli","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "index.js"), []byte(`fetch("https://api.example.test/v1/chat?key=`+ghSecret+`")`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: baseline created (exit 0)
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "audit", "--path", pkgDir}, &out, &errOut); code != 0 {
+		t.Fatalf("client audit run 1 exited %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "baseline created") {
+		t.Errorf("run 1 missing baseline created:\n%s", out.String())
+	}
+	if strings.Contains(strings.ToLower(out.String()+errOut.String()), secretFragLower) {
+		t.Errorf("run 1 leaked secret value (case-insensitive):\n%s", out.String())
+	}
+
+	// Inject a high-signal API path + bump version
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"test-cli","version":"1.1.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "index.js"), []byte(`fetch('/device_check_token');`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2: --fail-on high returns exit 3 and valid JSON matching Report schema
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "audit", "--path", pkgDir, "--fail-on", "high", "--json"}, &out, &errOut); code != 3 {
+		t.Fatalf("client audit run 2 with --fail-on high exited %d, want 3:\nstdout=%s\nstderr=%s", code, out.String(), errOut.String())
+	}
+	var jsonRep struct {
+		Summary struct {
+			ClientsChanged int `json:"clients_changed"`
+			FindingsHigh   int `json:"findings_high"`
+		} `json:"summary"`
+		Clients []struct {
+			ClientID string `json:"client_id"`
+			Status   string `json:"status"`
+			Findings []struct {
+				Target string `json:"target"`
+			} `json:"findings"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &jsonRep); err != nil {
+		t.Fatalf("run 2 --json failed to decode: %v\n%s", err, out.String())
+	}
+	if jsonRep.Summary.ClientsChanged != 1 || jsonRep.Summary.FindingsHigh < 1 || len(jsonRep.Clients) != 1 {
+		t.Errorf("unexpected run 2 JSON summary: %+v", jsonRep)
+	}
+	if strings.Contains(strings.ToLower(out.String()), secretFragLower) {
+		t.Errorf("run 2 JSON leaked secret fragment (including client_id):\n%s", out.String())
+	}
+
+	// Run 3: --update-baseline advances baseline; Run 4 exits 0 with --fail-on low
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "audit", "--path", pkgDir, "--update-baseline"}, &out, &errOut); code != 0 {
+		t.Fatalf("client audit --update-baseline exited %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "audit", "--path", pkgDir, "--fail-on", "low"}, &out, &errOut); code != 0 {
+		t.Fatalf("client audit after baseline update exited %d, want 0:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "no changes since baseline") {
+		t.Errorf("expected unchanged report:\n%s", out.String())
+	}
+
+	// Run 5: --include-baseline + --fail-on medium catches the pre-existing /device_check_token observation (exit 3)
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "audit", "--path", pkgDir, "--include-baseline", "--fail-on", "medium"}, &out, &errOut); code != 3 {
+		t.Errorf("client audit --include-baseline --fail-on medium exited %d, want 3:\n%s", code, out.String())
+	}
+
+	// Verify stored files AND directory names under TAGMARK_HOME never contain secret fragments (case-insensitive).
+	filesChecked := 0
+	if err := filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(strings.ToLower(p), secretFragLower) {
+			t.Errorf("stored path %s contains secret fragment", p)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		filesChecked++
+		b, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(strings.ToLower(string(b)), secretFragLower) {
+			t.Errorf("stored file %s contains secret fragment", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if filesChecked == 0 {
+		t.Fatal("expected at least one persisted baseline file under TAGMARK_HOME")
+	}
+}
+
+func TestClientWatchCommandFlagsAndJSON(t *testing.T) {
+	ctx := context.Background()
+	var out, errOut bytes.Buffer
+
+	// Invalid flags (including --proxy-addr without --proxy) must exit 2.
+	for _, badArgs := range [][]string{
+		{"client", "watch", "--client", "unknown-client"},
+		{"client", "watch", "--pid", "not-a-pid"},
+		{"client", "watch", "--pid", "0"},
+		{"client", "watch", "--allow-cidr", "not-a-cidr"},
+		{"client", "watch", "--interval", "50ms"},
+		{"client", "watch", "--duration", "-1s"},
+		{"client", "watch", "--idle-after", "0s"},
+		{"client", "watch", "--probe-threshold", "0"},
+		{"client", "watch", "--fail-on", "critical"},
+		{"client", "watch", "--proxy", "--proxy-addr", "0.0.0.0:8080"},
+		{"client", "watch", "--proxy-addr", "0.0.0.0:8080"},
+		{"client", "watch", "unexpected-arg"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := run(ctx, badArgs, &out, &errOut); code != 2 {
+			t.Errorf("%v exited %d, want 2 (stderr=%q)", badArgs, code, errOut.String())
+		}
+	}
+
+	// Short passive watch run in --json mode exits 0 and emits a valid JSON Report.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "watch", "--duration", "250ms", "--interval", "200ms", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("client watch --duration 250ms --json exited %d: %s", code, errOut.String())
+	}
+	var doc struct {
+		Mode         string   `json:"mode"`
+		NotEvaluated []string `json:"not_evaluated"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("client watch --json invalid JSON: %v\n%s", err, out.String())
+	}
+	if doc.Mode != "passive" || len(doc.NotEvaluated) == 0 {
+		t.Errorf("unexpected watch JSON report: %+v", doc)
+	}
+
+	// --duration with a long-running wrapped command must cancel the child cleanly
+	// without hanging and without returning exit code 255 (-1).
+	if runtime.GOOS != "windows" {
+		out.Reset()
+		errOut.Reset()
+		start := time.Now()
+		code := run(ctx, []string{"client", "watch", "--duration", "250ms", "--interval", "200ms", "--json", "--", "sleep", "30"}, &out, &errOut)
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("--duration + wrapped command hung for %s", elapsed)
+		}
+		if code != 0 {
+			t.Errorf("--duration + wrapped command exited %d, want 0 (stderr=%q)", code, errOut.String())
+		}
+		if !json.Valid(out.Bytes()) {
+			t.Errorf("--duration + wrapped command --json invalid: %s", out.String())
+		}
+	}
+
+	// inferWatchClient respects explicit --client over wrapped launcher command,
+	// and withProxyEnv strips NO_PROXY while setting proxy variables.
+	if cid, dname := inferWatchClient([]string{"npx", "@anthropic-ai/claude-code"}, []string{"claude-code"}); cid != "claude-code" || dname != "Claude Code" {
+		t.Errorf("inferWatchClient = (%q, %q), want (claude-code, Claude Code)", cid, dname)
+	}
+	env := withProxyEnv([]string{"PATH=/bin", "NO_PROXY=*", "HTTPS_PROXY=http://old"}, "http://127.0.0.1:9999")
+	joinedEnv := strings.Join(env, "\n")
+	if strings.Contains(joinedEnv, "NO_PROXY=") || strings.Contains(joinedEnv, "http://old") || !strings.Contains(joinedEnv, "HTTPS_PROXY=http://127.0.0.1:9999") {
+		t.Errorf("withProxyEnv unexpected:\n%s", joinedEnv)
+	}
+}
+
+func TestClientAllowCommandEndToEnd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TAGMARK_HOME", home)
+	ctx := context.Background()
+	secrets := testutil.Secrets(t)
+	var out, errOut bytes.Buffer
+
+	// Reject secret in --reason (Rule 1).
+	if code := run(ctx, []string{"client", "allow", "api.github.com", "--reason", "token " + secrets["github_typed"].Value}, &out, &errOut); code != 2 {
+		t.Errorf("client allow with secret in reason exited %d, want 2 (stderr=%q)", code, errOut.String())
+	}
+	// Reject invalid host/URL and unknown client.
+	for _, bad := range [][]string{
+		{"client", "allow", "https://api.github.com/v1"},
+		{"client", "allow", "api.github.com", "--client", "unknown-client"},
+		{"client", "allow", "--remove"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := run(ctx, bad, &out, &errOut); code != 2 {
+			t.Errorf("%v exited %d, want 2", bad, code)
+		}
+	}
+
+	// Add host + CIDR with flags after positional args.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "allow", "aws-mcp.us-east-1.api.aws", "10.0.0.0/8", "--client", "claude-code", "--reason", "AWS MCP"}, &out, &errOut); code != 0 {
+		t.Fatalf("client allow add exited %d: %s", code, errOut.String())
+	}
+
+	// List in text + JSON modes.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "allow"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "aws-mcp.us-east-1.api.aws") {
+		t.Fatalf("client allow list failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "allow", "--json"}, &out, &errOut); code != 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("client allow --json failed: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+
+	// Remove entry.
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "allow", "--remove", "aws-mcp.us-east-1.api.aws", "--client", "claude-code"}, &out, &errOut); code != 0 {
+		t.Fatalf("client allow --remove exited %d: %s", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"client", "allow"}, &out, &errOut); code != 0 || strings.Contains(out.String(), "aws-mcp.us-east-1.api.aws") || !strings.Contains(out.String(), "10.0.0.0/8") {
+		t.Errorf("post-remove list unexpected:\n%s", out.String())
 	}
 }
 

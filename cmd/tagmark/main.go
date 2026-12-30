@@ -1,10 +1,11 @@
 // Command tagmark is the Tagmark client.
 //
-//	scan   offline report of secrets that entered agent context
-//	init   set up a repo and this machine
-//	hook   run by Claude Code at session start and end; local work only
-//	send   ship queued metadata to the service; the only command that uses
-//	       the network (init runs it once)
+//	scan    offline report of secrets that entered agent context
+//	ignore  manage the auditable local ignore list (hashes only)
+//	client  client-layer auditing (audit: offline bundle/baseline diff; watch: zero-root egress monitor)
+//	init    set up a repo and this machine
+//	hook    run by Claude Code at session start and end; local work only
+//	send    ship queued metadata to the Tagmark service (init runs it once)
 package main
 
 import (
@@ -14,11 +15,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/tagmark-dev/tagmark/internal/clientaudit"
+	"github.com/tagmark-dev/tagmark/internal/clientwatch"
 	"github.com/tagmark-dev/tagmark/internal/fingerprint"
 	"github.com/tagmark-dev/tagmark/internal/hook"
 	"github.com/tagmark-dev/tagmark/internal/report"
@@ -27,10 +33,11 @@ import (
 	"github.com/tagmark-dev/tagmark/internal/sender"
 	"github.com/tagmark-dev/tagmark/internal/setup"
 	"github.com/tagmark-dev/tagmark/internal/state"
+	"github.com/tagmark-dev/tagmark/internal/watchproxy"
 )
 
 // version is set at release time with -ldflags.
-var version = "0.2.0-dev"
+var version = "0.3.0-dev"
 
 const usage = `Usage:
   tagmark scan [--path DIR] [--codex-path DIR] [--repo DIR] [--locate all|FP[,FP...]]
@@ -39,6 +46,19 @@ const usage = `Usage:
                                          agent/MCP configs, and context-to-code exposure
   tagmark ignore [FP...] [--reason TEXT] [--remove] [--json]
                                          manage the auditable local ignore list (hashes only)
+  tagmark client audit [--client NAME[,NAME...]] [--path PATH]...
+                       [--update-baseline] [--include-baseline]
+                       [--fail-on low|medium|high] [--verbose] [--json]
+                                         audit installed AI desktop apps & CLIs against local baselines
+  tagmark client watch [--client NAME[,NAME...]] [--pid PID]...
+                       [--interval 1s] [--duration 0] [--repo DIR]
+                       [--allow-host HOST[,HOST...]] [--allow-cidr CIDR[,CIDR...]]
+                       [--no-allowlist] [--idle-after 60s] [--probe-threshold 5]
+                       [--proxy] [--proxy-addr 127.0.0.1:0]
+                       [--fail-on low|medium|high] [--json] [-- COMMAND [ARGS...]]
+                                         watch active AI client egress and localhost probing (zero-root)
+  tagmark client allow [HOST|CIDR...] [--client NAME] [--reason TEXT] [--remove] [--json]
+                                         manage the auditable watch host/CIDR allowlist
   tagmark init [--repo DIR] [--api-url URL]
                                          add Tagmark's canary hooks to a repo (hosted beta;
                                          API key: TAGMARK_API_KEY)
@@ -71,6 +91,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runScan(ctx, args[1:], stdout, stderr)
 	case "ignore":
 		return runIgnore(args[1:], stdout, stderr)
+	case "client":
+		return runClient(ctx, args[1:], stdout, stderr)
 	case "init":
 		return runInit(ctx, args[1:], stdout, stderr)
 	case "send":
@@ -502,5 +524,608 @@ func runSend(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Sent %d events (%d refused), minted %d canaries.\n", res.Sent, res.Refused, res.Minted)
 		}
 	}
+	return 0
+}
+
+const clientUsage = `Usage:
+  tagmark client audit [--client NAME[,NAME...]] [--path PATH]...
+                       [--update-baseline] [--include-baseline]
+                       [--fail-on low|medium|high] [--verbose] [--json]
+                                         audit installed AI desktop apps & CLIs against local baselines
+  tagmark client watch [--client NAME[,NAME...]] [--pid PID]...
+                       [--interval 1s] [--duration 0] [--repo DIR]
+                       [--allow-host HOST[,HOST...]] [--allow-cidr CIDR[,CIDR...]]
+                       [--no-allowlist] [--idle-after 60s] [--probe-threshold 5]
+                       [--proxy] [--proxy-addr 127.0.0.1:0]
+                       [--fail-on low|medium|high] [--json] [-- COMMAND [ARGS...]]
+                                         watch active AI client egress and localhost probing (zero-root)
+  tagmark client allow [HOST|CIDR...] [--client NAME] [--reason TEXT] [--remove] [--json]
+                                         manage the auditable watch host/CIDR allowlist
+
+client audit inspects installed AI clients offline (macOS apps, app.asar archives,
+native/Wasm modules, codesign entitlements, Info.plist privacy keys, and endpoints)
+and diffs updates against local snapshots in $TAGMARK_HOME/clients/.
+
+client watch monitors running AI client PIDs without root (ps/lsof on macOS,
+/proc on Linux) for unexpected external egress, localhost port probing, and idle
+beacons. Add --proxy for an opt-in loopback-only HTTP CONNECT proxy (no TLS MITM)
+that gives exact hostname attribution and zero polling gaps. Configured MCP server
+hosts and saved watch-allowlist.toml entries are applied automatically unless
+--no-allowlist is passed.
+`
+
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+func runClient(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, clientUsage)
+		return 2
+	}
+	switch args[0] {
+	case "audit":
+		return runClientAudit(ctx, args[1:], stdout, stderr)
+	case "watch":
+		return runClientWatch(ctx, args[1:], stdout, stderr)
+	case "allow":
+		return runClientAllow(args[1:], stdout, stderr)
+	case "help", "-h", "--help":
+		fmt.Fprint(stdout, clientUsage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "tagmark client: unknown subcommand %q\n\n%s", report.SanitizeText(args[0]), clientUsage)
+		return 2
+	}
+}
+
+func runClientAudit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tagmark client audit", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	validIDs := strings.Join(clientaudit.KnownClientIDs(), ",")
+	clientNames := fs.String("client", "", "comma-separated built-in client IDs ("+validIDs+", or \"all\")")
+	var customPaths multiFlag
+	fs.Var(&customPaths, "path", "custom .app bundle, directory, or CLI binary to audit (repeatable; skips auto-discovery unless --client is also set)")
+	updateBaseline := fs.Bool("update-baseline", false, "accept changed snapshots as the new local baselines (archives prior baselines)")
+	includeBaseline := fs.Bool("include-baseline", false, "also display and evaluate standalone baseline observations on already-baselined clients")
+	failOn := fs.String("fail-on", "", "exit with code 3 if any diff finding (or baseline observation with --include-baseline) meets or exceeds severity (low, medium, high)")
+	verbose := fs.Bool("verbose", false, "show all findings and per-client stats without truncation")
+	asJSON := fs.Bool("json", false, "print the report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "tagmark client audit: unexpected argument %q\n", report.SanitizeText(fs.Arg(0)))
+		return 2
+	}
+
+	var threshold clientaudit.Severity
+	if *failOn != "" {
+		sev, err := clientaudit.ParseSeverity(*failOn)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client audit: --fail-on: %v\n", err)
+			return 2
+		}
+		threshold = sev
+	}
+	if *updateBaseline && threshold != "" {
+		fmt.Fprintln(stderr, "tagmark client audit: --update-baseline cannot be combined with --fail-on")
+		return 2
+	}
+
+	for _, p := range customPaths {
+		if strings.TrimSpace(p) == "" {
+			fmt.Fprintln(stderr, "tagmark client audit: --path cannot be empty")
+			return 2
+		}
+	}
+
+	var filter []string
+	hasClientFlag := *clientNames != ""
+	if hasClientFlag {
+		ids, _, err := clientaudit.ParseClientFilter(*clientNames)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client audit: --client: %v\n", err)
+			return 2
+		}
+		filter = ids
+	}
+	skipAuto := len(customPaths) > 0 && !hasClientFlag
+
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "tagmark client audit: %s\n", report.SanitizeText(err.Error()))
+		return 1
+	}
+
+	stateDir, err := fingerprint.DefaultDir()
+	if err != nil {
+		return fail(err)
+	}
+	set, err := rules.Default()
+	if err != nil {
+		return fail(err)
+	}
+	home, _ := os.UserHomeDir()
+
+	rep, err := clientaudit.Run(ctx, clientaudit.Options{
+		StateDir:        stateDir,
+		Home:            home,
+		Version:         version,
+		Rules:           set,
+		ClientFilter:    filter,
+		CustomPaths:     customPaths,
+		SkipAuto:        skipAuto,
+		UpdateBaseline:  *updateBaseline,
+		IncludeBaseline: *includeBaseline,
+	})
+	if err != nil {
+		return fail(err)
+	}
+
+	if *asJSON {
+		err = report.ClientAuditJSON(stdout, rep)
+	} else {
+		err = report.ClientAuditText(stdout, rep, report.ClientAuditOptions{Verbose: *verbose})
+	}
+	if err != nil {
+		return fail(err)
+	}
+
+	if rep.Summary.Errors > 0 {
+		return 1
+	}
+	if threshold != "" && rep.ExceedsThreshold(threshold, *includeBaseline) {
+		return 3
+	}
+	return 0
+}
+
+func runClientWatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// Split optional wrapped command after "--" so flags belong strictly to watch.
+	var flagArgs, wrappedCmd []string
+	for i, a := range args {
+		if a == "--" {
+			flagArgs = args[:i]
+			wrappedCmd = args[i+1:]
+			break
+		}
+	}
+	if wrappedCmd == nil && (len(args) == 0 || args[len(args)-1] != "--") {
+		flagArgs = args
+	}
+
+	fs := flag.NewFlagSet("tagmark client watch", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	validIDs := strings.Join(clientaudit.KnownClientIDs(), ",")
+	clientNames := fs.String("client", "", "comma-separated built-in client IDs ("+validIDs+", or \"all\")")
+	var pidFlags multiFlag
+	fs.Var(&pidFlags, "pid", "explicit process ID to watch (repeatable)")
+	interval := fs.Duration("interval", clientwatch.DefaultInterval, "socket polling interval (min 200ms)")
+	duration := fs.Duration("duration", 0, "stop automatically after this duration (0 = until Ctrl-C or wrapped command exit)")
+	repoDir := fs.String("repo", ".", "repository to inspect for configured MCP/route hosts (empty to skip)")
+	var allowHosts multiFlag
+	fs.Var(&allowHosts, "allow-host", "additional allowed hostname or domain suffix (repeatable or comma-separated)")
+	var allowCIDRs multiFlag
+	fs.Var(&allowCIDRs, "allow-cidr", "additional allowed IP or CIDR range for passive mode (repeatable or comma-separated)")
+	noAllowlist := fs.Bool("no-allowlist", false, "ignore saved watch-allowlist.toml and configured MCP/route hosts for a strict audit")
+	idleAfter := fs.Duration("idle-after", clientwatch.DefaultIdleAfter, "flag new external connections as idle beacons after this much inactivity")
+	probeThreshold := fs.Int("probe-threshold", clientwatch.DefaultProbeThreshold, "distinct loopback ports in 15s required to flag localhost probing")
+	useProxy := fs.Bool("proxy", false, "start an opt-in loopback-only HTTP CONNECT metadata proxy (no TLS MITM)")
+	proxyAddr := fs.String("proxy-addr", "127.0.0.1:0", "loopback bind address for --proxy (127.0.0.1:<port> or [::1]:<port>)")
+	failOn := fs.String("fail-on", "", "exit with code 3 if any alert meets or exceeds severity (low, medium, high)")
+	asJSON := fs.Bool("json", false, "print the final summary report as JSON")
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "tagmark client watch: unexpected argument %q (use -- before a wrapped command)\n", report.SanitizeText(fs.Arg(0)))
+		return 2
+	}
+
+	var threshold clientaudit.Severity
+	if *failOn != "" {
+		sev, err := clientaudit.ParseSeverity(*failOn)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client watch: --fail-on: %s\n", report.SanitizeText(err.Error()))
+			return 2
+		}
+		threshold = sev
+	}
+	if *interval < clientwatch.MinInterval {
+		fmt.Fprintf(stderr, "tagmark client watch: --interval must be at least %s\n", clientwatch.MinInterval)
+		return 2
+	}
+	if *duration < 0 {
+		fmt.Fprintln(stderr, "tagmark client watch: --duration cannot be negative")
+		return 2
+	}
+	if *idleAfter <= 0 {
+		fmt.Fprintln(stderr, "tagmark client watch: --idle-after must be positive")
+		return 2
+	}
+	if *probeThreshold < 1 {
+		fmt.Fprintln(stderr, "tagmark client watch: --probe-threshold must be >= 1")
+		return 2
+	}
+
+	var filter []string
+	allClients := false
+	if *clientNames != "" {
+		ids, all, err := clientaudit.ParseClientFilter(*clientNames)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client watch: --client: %s\n", report.SanitizeText(err.Error()))
+			return 2
+		}
+		filter = ids
+		allClients = all
+	}
+
+	var pids []int
+	for _, raw := range pidFlags {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			n, err := strconv.Atoi(p)
+			if err != nil || n <= 0 {
+				fmt.Fprintf(stderr, "tagmark client watch: invalid --pid %q\n", report.SanitizeText(p))
+				return 2
+			}
+			pids = append(pids, n)
+		}
+	}
+
+	var hostList, cidrList []string
+	for _, raw := range allowHosts {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				hostList = append(hostList, p)
+			}
+		}
+	}
+	for _, raw := range allowCIDRs {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cidrList = append(cidrList, p)
+			}
+		}
+	}
+	allowlist, err := clientwatch.NewAllowlist(hostList, cidrList)
+	if err != nil {
+		fmt.Fprintf(stderr, "tagmark client watch: %s\n", report.SanitizeText(err.Error()))
+		return 2
+	}
+
+	// Validate --proxy-addr unconditionally so invalid/non-loopback values fail fast.
+	if _, _, err := watchproxy.ValidateLoopbackAddr(*proxyAddr); err != nil {
+		fmt.Fprintf(stderr, "tagmark client watch: --proxy-addr: %s\n", report.SanitizeText(err.Error()))
+		return 2
+	}
+
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "tagmark client watch: %s\n", report.SanitizeText(err.Error()))
+		return 1
+	}
+
+	// Bind --duration directly onto watchCtx so both clientwatch.Run and any
+	// wrapped command terminate together when --duration expires.
+	var watchCtx context.Context
+	var cancel context.CancelFunc
+	if *duration > 0 {
+		watchCtx, cancel = context.WithTimeout(ctx, *duration)
+	} else {
+		watchCtx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	var proxySrv *watchproxy.Server
+	var proxyEvents <-chan clientwatch.ProxyConnect
+	mode := "passive"
+	proxyDisplayURL := ""
+	proxyClientID, proxyClientName := inferWatchClient(wrappedCmd, filter)
+
+	if *useProxy {
+		proxySrv, err = watchproxy.StartWithOptions(*proxyAddr, watchproxy.Options{
+			RequireAuth: len(wrappedCmd) > 0,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		defer proxySrv.Close()
+		proxyEvents = proxySrv.Events()
+		proxyDisplayURL = proxySrv.URL()
+		mode = "passive+proxy"
+	}
+
+	home, _ := os.UserHomeDir()
+	var allowParts []string
+	if !*noAllowlist {
+		if stateDir, dirErr := fingerprint.DefaultDir(); dirErr == nil {
+			af, loadErr := clientwatch.LoadAllowlistFile(stateDir)
+			if loadErr != nil {
+				return fail(loadErr)
+			}
+			if n := allowlist.AddSaved(af); n > 0 {
+				allowParts = append(allowParts, fmt.Sprintf("%d saved (watch-allowlist.toml)", n))
+			}
+		}
+		cfgHosts := clientwatch.DiscoverConfigHosts(*repoDir, home, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
+		if n := allowlist.AddConfigHosts(cfgHosts); n > 0 {
+			allowParts = append(allowParts, fmt.Sprintf("%d configured MCP/route host(s)", n))
+		}
+	}
+	allowSummary := strings.Join(allowParts, ", ")
+
+	// When wrapping a command, write live watch header/alerts to stderr so the
+	// wrapped command owns stdout exclusively (zero concurrent write races).
+	liveOut := stdout
+	if len(wrappedCmd) > 0 {
+		liveOut = stderr
+	}
+	if !*asJSON {
+		report.ClientWatchHeader(liveOut, mode, proxyDisplayURL, wrappedCmd, allowSummary)
+	}
+
+	var childExitCode int
+	var childDone chan error
+	if len(wrappedCmd) > 0 {
+		cmd := exec.CommandContext(watchCtx, wrappedCmd[0], wrappedCmd[1:]...)
+		cmd.Stdin = os.Stdin
+		if *asJSON {
+			cmd.Stdout = stderr
+		} else {
+			cmd.Stdout = stdout
+		}
+		cmd.Stderr = stderr
+		if proxySrv != nil {
+			cmd.Env = withProxyEnv(os.Environ(), proxySrv.AuthURL())
+		}
+		if err := cmd.Start(); err != nil {
+			return fail(fmt.Errorf("start %s: %w", filepath.Base(wrappedCmd[0]), err))
+		}
+		pids = append(pids, cmd.Process.Pid)
+		childDone = make(chan error, 1)
+		go func() {
+			waitErr := cmd.Wait()
+			// Close the proxy before cancelling watchCtx so any final buffered
+			// proxy events are drained cleanly before the report is snapshotted.
+			if proxySrv != nil {
+				_ = proxySrv.Close()
+			}
+			childDone <- waitErr
+			cancel()
+		}()
+	}
+
+	var outMu sync.Mutex
+	var onAlert func(clientwatch.Alert)
+	if !*asJSON {
+		onAlert = func(a clientwatch.Alert) {
+			outMu.Lock()
+			defer outMu.Unlock()
+			report.ClientWatchAlertLine(liveOut, a)
+		}
+	}
+
+	opts := clientwatch.Options{
+		Version:           version,
+		Home:              home,
+		ClientFilter:      filter,
+		IncludeAllClients: allClients,
+		PIDs:              pids,
+		Interval:          *interval,
+		IdleAfter:         *idleAfter,
+		ProbeThreshold:    *probeThreshold,
+		Allowlist:         allowlist,
+		Mode:              mode,
+		WrappedCommand:    len(wrappedCmd) > 0,
+		ProxyEvents:       proxyEvents,
+		ProxyClientID:     proxyClientID,
+		ProxyDisplay:      proxyClientName,
+		OnAlert:           onAlert,
+	}
+	if proxySrv != nil {
+		opts.ProxyAddr = proxySrv.Addr()
+		opts.ProxyPort = proxySrv.Port()
+		opts.ProxyBindIP = proxySrv.BindIP()
+		opts.ProxyDropped = proxySrv.Dropped
+	}
+
+	rep := clientwatch.Run(watchCtx, opts)
+
+	// Cancel watchCtx and close proxy before waiting on childDone so a child
+	// still running at --duration expiry is terminated immediately.
+	cancel()
+	if proxySrv != nil {
+		_ = proxySrv.Close()
+	}
+
+	if childDone != nil {
+		if err := <-childDone; err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				code := exitErr.ExitCode()
+				if code > 0 {
+					childExitCode = code
+				} else if ctx.Err() == nil && watchCtx.Err() == nil {
+					// Killed by an external signal (ExitCode == -1): map to 1, never 255.
+					childExitCode = 1
+				}
+			} else if ctx.Err() == nil && watchCtx.Err() == nil {
+				childExitCode = 1
+			}
+		}
+	}
+
+	if *asJSON {
+		if err := report.ClientWatchJSON(stdout, rep); err != nil {
+			return fail(err)
+		}
+	} else {
+		if err := report.ClientWatchText(liveOut, rep); err != nil {
+			return fail(err)
+		}
+	}
+
+	if threshold != "" && rep.ExceedsThreshold(threshold) {
+		return 3
+	}
+	if childExitCode != 0 {
+		return childExitCode
+	}
+	return 0
+}
+
+func inferWatchClient(wrappedCmd, filter []string) (id, display string) {
+	// Respect an explicit single --client flag even when wrapping via a launcher
+	// such as `npx @anthropic-ai/claude-code`.
+	if len(filter) == 1 {
+		return filter[0], clientaudit.DisplayNameFor(filter[0])
+	}
+	if len(wrappedCmd) > 0 {
+		base := strings.ToLower(filepath.Base(wrappedCmd[0]))
+		switch base {
+		case "claude":
+			return "claude-code", "Claude Code"
+		case "codex":
+			return "codex-cli", "Codex CLI"
+		case "cursor":
+			return "cursor", "Cursor"
+		default:
+			return "cmd-" + base, base
+		}
+	}
+	return "proxy", "Proxied client"
+}
+
+func withProxyEnv(env []string, proxyURL string) []string {
+	out := make([]string, 0, len(env)+4)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		switch strings.ToUpper(k) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		"HTTPS_PROXY="+proxyURL,
+		"HTTP_PROXY="+proxyURL,
+		"https_proxy="+proxyURL,
+		"http_proxy="+proxyURL,
+	)
+}
+
+func runClientAllow(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tagmark client allow", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	validIDs := strings.Join(clientaudit.KnownClientIDs(), ",")
+	clientName := fs.String("client", "", "scope entry to one client ("+validIDs+"; omit for all clients)")
+	reason := fs.String("reason", "", "audit note explaining why this host or CIDR is allowed (never paste a secret)")
+	remove := fs.Bool("remove", false, "remove matching host/CIDR entry(s) from watch-allowlist.toml")
+	asJSON := fs.Bool("json", false, "print the allowlist as JSON")
+	if err := fs.Parse(reorderFlags(args, map[string]bool{"reason": true, "client": true})); err != nil {
+		return 2
+	}
+
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "tagmark client allow: %s\n", report.SanitizeText(err.Error()))
+		return 1
+	}
+
+	clientScope := ""
+	if strings.TrimSpace(*clientName) != "" {
+		ids, all, err := clientaudit.ParseClientFilter(*clientName)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client allow: --client: %s\n", report.SanitizeText(err.Error()))
+			return 2
+		}
+		if !all {
+			if len(ids) != 1 {
+				fmt.Fprintln(stderr, "tagmark client allow: --client accepts a single client ID (or omit for all clients)")
+				return 2
+			}
+			clientScope = ids[0]
+		}
+	}
+
+	stateDir, err := fingerprint.DefaultDir()
+	if err != nil {
+		return fail(err)
+	}
+	af, err := clientwatch.LoadAllowlistFile(stateDir)
+	if err != nil {
+		return fail(err)
+	}
+	allowPath := clientwatch.AllowlistPath(stateDir)
+	displayPath := allowPath
+	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(allowPath, home+string(filepath.Separator)) {
+		displayPath = "~" + allowPath[len(home):]
+	}
+
+	var targets []string
+	for _, arg := range fs.Args() {
+		for _, part := range strings.Split(arg, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				targets = append(targets, p)
+			}
+		}
+	}
+
+	if len(targets) == 0 {
+		if *remove {
+			fmt.Fprintln(stderr, "tagmark client allow: --remove requires at least one host or CIDR")
+			return 2
+		}
+		if *asJSON {
+			if err := report.WatchAllowJSON(stdout, af, displayPath); err != nil {
+				return fail(err)
+			}
+		} else {
+			if err := report.WatchAllowText(stdout, af, displayPath); err != nil {
+				return fail(err)
+			}
+		}
+		return 0
+	}
+
+	if *remove {
+		removed, err := af.Remove(targets, clientScope)
+		if err != nil {
+			fmt.Fprintf(stderr, "tagmark client allow: %s\n", report.SanitizeText(err.Error()))
+			return 2
+		}
+		if removed == 0 {
+			fmt.Fprintf(stdout, "No matching entries found in %s.\n", displayPath)
+			return 0
+		}
+		if err := clientwatch.SaveAllowlistFile(stateDir, af); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintf(stdout, "Removed %d allowlist entry(s) from %s.\n", removed, displayPath)
+		return 0
+	}
+
+	set, err := rules.Default()
+	if err != nil {
+		return fail(err)
+	}
+	if err := clientwatch.ValidateAllowReason(*reason, set); err != nil {
+		fmt.Fprintf(stderr, "tagmark client allow: %s\n", report.SanitizeText(err.Error()))
+		return 2
+	}
+	added, updated, err := af.Add(targets, clientScope, *reason, time.Now())
+	if err != nil {
+		fmt.Fprintf(stderr, "tagmark client allow: %s\n", report.SanitizeText(err.Error()))
+		return 2
+	}
+	if err := clientwatch.SaveAllowlistFile(stateDir, af); err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "Saved %d new, %d updated entry(s) in %s.\n", added, updated, displayPath)
 	return 0
 }

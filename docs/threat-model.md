@@ -18,6 +18,8 @@ A safety net. It tells you when context your AI coding agents sent out has been 
 | Secrets entering agent context | An agent reads `.env` or prints a token | Near miss, from transcripts (`tagmark scan`) or hooks (v1) |
 | Secrets saved in local agent or MCP configs | Clicking "always allow" writes a token into `.claude/settings.local.json`, or plaintext keys sit in `.mcp.json`, `~/.claude.json`, or `config.toml` | Local settings & agent/MCP config posture check in `tagmark scan` (separate from transcript near misses) |
 | Context to code | A secret from agent context ends up in a repository file | Near-miss fingerprint correlation against the repository working tree in `tagmark scan` (with `.git/index` tracking status) |
+| Client-layer supply-chain or telemetry changes | An AI desktop app or CLI update ships an opaque encrypted blob, Wasm/native binary, broader macOS entitlement, privacy prompt, or new API endpoint outside the transcript/MCP layer | Local baseline capture and diffing in `tagmark client audit` (plus standalone baseline observations on first run) |
+| Unexpected client runtime egress or local probing | An AI desktop app or CLI phones home while idle, probes localhost ports, or connects to non-allowlisted external hosts | Zero-root process/socket polling and opt-in loopback-only CONNECT metadata proxy in `tagmark client watch` |
 | Broken setup | A hook stops running after an agent update | Machine shows as uncovered; challenge canaries fail (v1) |
 
 ## Out of scope
@@ -33,6 +35,14 @@ A safety net. It tells you when context your AI coding agents sent out has been 
 ### `tagmark scan`
 
 Nothing. It runs offline. Output stays on your machine and never contains a secret value.
+
+### `tagmark client audit`
+
+Nothing. It runs offline (`TestDependencies` verifies `internal/clientaudit` imports no network I/O packages). It reads installed AI app bundles and CLIs read-only and stores metadata-only baselines under `$TAGMARK_HOME/clients/` — never user data, raw file contents, or secret values (URL userinfo/query strings are stripped and secret-shaped strings are redacted before writing).
+
+### `tagmark client watch`
+
+Nothing to Tagmark. Passive mode (`internal/clientwatch`) reads local user-owned process and socket tables (`ps`/`lsof` on macOS, `/proc` on Linux) and cannot open sockets (`TestDependencies` verifies it imports no network I/O packages). The opt-in `--proxy` mode (`internal/watchproxy`) binds loopback only (`127.0.0.1` / `::1`), performs no TLS interception (no root CA, no MITM), and records only `host:port`, timing, and connection metadata locally.
 
 ### `tagmark hook` (hosted service)
 
@@ -81,3 +91,5 @@ Every number Tagmark shows is labelled:
 - A probe result is "none observed" or a leak, never a pass. A route that keeps prompts and never uses them stays invisible to a probe too.
 - Route probes reach only routes that speak the Anthropic Messages API with an API key. Bedrock, Vertex and Foundry routes show as "not probed".
 - First-tier providers (Anthropic, OpenAI directly) were not implicated in the 2026 Dragos research; teams on them will rarely see a firing.
+- `tagmark client audit` inspects static bundles, `app.asar` archives, plists, and code signatures only; it does not disassemble native Mach-O/ELF bytecode, read OS-private TCC grants (such as Full Disk Access), or observe runtime network egress.
+- `tagmark client watch` runs without root or TLS MITM: passive socket polling sees `IP:port` only (no TLS paths, headers, or SNI hostnames, and sub-poll bursts can be missed), and neither passive mode nor `--proxy` observes in-process syscalls or macOS XPC system daemons (such as `devicecheckd`).

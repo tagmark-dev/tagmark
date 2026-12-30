@@ -100,11 +100,69 @@ tagmark scan --repo ""
 - **Public-by-design keys separated.** Supabase anon/publishable keys, Firebase web config keys, and Stripe publishable keys are listed separately so they never inflate your near-miss count.
 - **`.claude/settings.local.json` checked separately.** Hardcoded secrets in `permissions.allow` Bash rules or `env` are reported in their own section alongside whether the file is tracked in git (checked by reading `.git/index` directly without spawning `git`), so local settings exposure is never confused with credentials already sent to a model provider.
 
+## `tagmark client audit`
+
+`tagmark client audit` extends Tagmark from the agent/context layer down to the **installed AI clients themselves** (desktop wrappers and CLIs). It auto-discovers locally installed clients — macOS Claude Desktop, Cursor, and ChatGPT Desktop, plus `claude` (Claude Code) and `codex` (Codex CLI) on `PATH`, as well as custom `--path` targets — captures local metadata baselines under `~/.config/tagmark/clients/`, and diffs future updates for high-signal changes:
+
+- **Opaque high-entropy blobs, Wasm, and native modules:** Flags added or modified encrypted/high-entropy blobs (`*.bin` / `*.dat` >= 4 KiB with Shannon entropy > 7.5), WebAssembly modules (`.wasm` or `\x00asm` magic bytes even with disguised extensions), and native `.node`/`.dylib`/Mach-O/ELF binaries inside app bundles, Electron `app.asar` archives, and `app.asar.unpacked/`.
+- **macOS entitlements & privacy strings:** Inspects code-signing identity (`TeamIdentifier`, `CDHash`, ad-hoc downgrades, `app-sandbox` removal), `codesign` entitlements, and `Info.plist` privacy usage keys (`NSInputMonitoringUsageDescription`, `NSAccessibilityUsageDescription`, `NSScreenCaptureUsageDescription`, `NSAppleEventsUsageDescription`, `NSLocalNetworkUsageDescription`, etc.).
+- **Newly introduced URLs & API paths:** Extracts canonicalized URLs (query/userinfo stripped) and relative API paths (such as `/device_check_token`) from bundled JS/resources and native CLI binaries, alerting only on newly added endpoints across updates so output stays low-noise.
+
+On first discovery, `tagmark client audit` creates a baseline and surfaces standalone **baseline observations** for pre-existing high-signal artifacts. Subsequent runs diff read-only against the saved baseline without mutating it until you explicitly accept the update.
+
+```bash
+# Discover installed AI clients and create or diff local baselines:
+tagmark client audit
+
+# Audit specific clients or custom app bundles / CLI binaries:
+tagmark client audit --client claude-desktop,claude-code
+tagmark client audit --path /Applications/MyAI.app
+
+# Automation / CI mode: exit code 3 if any diff finding meets or exceeds severity:
+tagmark client audit --fail-on high --json
+
+# Include standalone baseline observations on already-baselined clients:
+tagmark client audit --include-baseline
+
+# Accept reviewed updates as the new local baselines (archives prior baselines):
+tagmark client audit --update-baseline
+```
+
+## `tagmark client watch`
+
+`tagmark client watch` is a lightweight, zero-root runtime monitor for active AI desktop apps and CLIs (macOS `ps`/`lsof`, Linux `/proc` + `/proc/net/*`). It follows each client's full process tree (including Electron Network/Renderer helpers and child MCP servers) and watches for:
+
+- **Unexpected external egress:** Flags connections to non-allowlisted hosts (`--proxy` mode) or non-allowlisted external IPs (passive socket mode).
+- **Localhost port probing:** Flags clients rapidly contacting multiple distinct non-listening ports on `127.0.0.1` / `::1` (such as scanning local proxy or debug ports).
+- **Idle / background beacons:** Flags brand-new external connections opened while a client has been idle past `--idle-after` (ignoring persistent keepalive sockets opened while active).
+
+```bash
+# Passively watch all running AI clients without root (Ctrl-C for summary):
+tagmark client watch
+
+# Watch a specific client or PID for 60s and exit 3 on any HIGH alert:
+tagmark client watch --client claude-desktop --duration 60s --fail-on high --json
+
+# Opt-in loopback-only HTTP CONNECT proxy (no TLS MITM) for exact hostnames and zero polling gaps:
+tagmark client watch --proxy -- claude
+tagmark client watch --proxy --proxy-addr 127.0.0.1:8888 --allow-host gateway.corp.internal
+
+# Manage the auditable host/CIDR allowlist (~/.config/tagmark/watch-allowlist.toml):
+tagmark client allow api.github.com --client claude-code --reason "GitHub MCP server"
+tagmark client allow                           # audit saved allowlist entries
+tagmark client allow --remove api.github.com   # remove an entry
+tagmark client watch --no-allowlist            # bypass saved allowlist & auto-discovered MCP hosts
+```
+
+Configured remote MCP server hosts and custom model routes (from `.mcp.json`, `~/.claude.json`, `.claude/settings.json`, `~/.claude/settings.json`, `.codex/config.toml`, `~/.codex/config.toml`) plus saved `watch-allowlist.toml` entries are applied automatically and listed in the watch header unless `--no-allowlist` is passed.
+
+**OS limits (always shown in `Not evaluated`):** Unprivileged socket polling sees `IP:port` only (no TLS paths, headers, or SNI hostnames, and short `<interval` bursts can fall between polls), and cannot observe in-process syscalls or macOS XPC system daemons (such as `devicecheckd`). Adding `--proxy` gives exact `CONNECT host:port` hostnames with zero polling gaps while still never intercepting or decrypting TLS traffic.
+
 ### Verifiable privacy and offline guarantees
 
 Tagmark's guarantees are enforced by automated tests you can run yourself (`go test ./...`):
 
-- **Zero network imports in scanning or hooks (`TestDependencies`):** The only third-party dependency in the entire client is `github.com/BurntSushi/toml`, and Go's import graph verifies that `internal/scan`, `internal/transcript`, `internal/rules`, `internal/report`, `internal/route`, and `internal/hook` cannot import `net` or `net/*`.
+- **Strict network isolation (`TestDependencies`):** The only third-party dependency in the entire client is `github.com/BurntSushi/toml`. Go's import graph verifies that `internal/scan`, `internal/clientaudit`, `internal/clientwatch`, `internal/transcript`, `internal/rules`, `internal/report`, `internal/route`, and `internal/hook` cannot import `net` or `net/*` (beyond pure value-type `net/netip` IP/CIDR parsing). Only `internal/sender` and the isolated loopback-only `internal/watchproxy` (and `cmd/tagmark`) may use network I/O.
 - **Zero secret values emitted (`TestBinaryLeaksNoSecretValues`):** Builds the real binary, runs `scan` and `--locate` in text and JSON modes over fixture transcripts and `.claude/settings.local.json`, and asserts that no 8-character fragment of any fixture secret appears in stdout, stderr, or any file written to disk.
 - **Silence is never green (`TestNothingFoundIsNotGreen`):** Every report names what was *not* evaluated (unparseable lines, unreadable files, transcript retention, other machines) and never claims a machine is "safe" or "clean".
 
@@ -116,11 +174,11 @@ Tagmark's guarantees are enforced by automated tests you can run yourself (`go t
 
 ## Open Source and Hosted Beta
 
-| | Open Source (`tagmark scan`) | Hosted Beta (`tagmark init` / `tagmark send`) |
+| | Open Source (`tagmark scan`, `tagmark client audit`, `tagmark client watch`) | Hosted Beta (`tagmark init` / `tagmark send`) |
 | --- | --- | --- |
 | **License / Price** | Apache 2.0, free forever | Waitlist open at [tagmark.dev](https://tagmark.dev) |
-| **Runs** | 100% offline on your machine | Lightweight local hooks + hosted canary listeners |
-| **Detects** | Real secrets in agent transcripts and configs, plus agent posture & context-to-code exposure | Active external use of per-session canaries (provider leaks, reseller/router logging, downstream scrapers), CI route probes, and 90-day route & MCP blast-radius inventory |
+| **Runs** | Locally on your machine (`scan` & `client audit` 100% offline; `client watch` zero-root passive or opt-in loopback `--proxy`) | Lightweight local hooks + hosted canary listeners |
+| **Detects** | Real secrets in agent transcripts and configs, agent posture & context-to-code exposure, client-layer update diffs (blobs, Wasm/native modules, macOS entitlements, privacy keys, endpoints), and runtime client egress, localhost probing, and idle beacons | Active external use of per-session canaries (provider leaks, reseller/router logging, downstream scrapers), CI route probes, and 90-day route & MCP blast-radius inventory |
 | **Leaves your machine** | Nothing | Metadata only (session ID, repo, stripped route, MCP server identities, canary ID) — never prompts, code, or secret values |
 
 See [docs/threat-model.md](docs/threat-model.md) for the exact threat model and data-flow table.

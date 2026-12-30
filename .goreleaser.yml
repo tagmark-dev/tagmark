@@ -53,7 +53,7 @@ changelog:
 homebrew_casks:
   - name: tagmark
     homepage: https://tagmark.dev
-    description: Offline secret-exposure scanner and canary client for AI coding agents
+    description: Offline secret scanner, client auditor, and canary client for AI coding agents
     license: Apache-2.0
     repository:
       owner: tagmark-dev
