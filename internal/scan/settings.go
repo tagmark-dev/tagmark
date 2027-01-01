@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tagmark-dev/tagmark/internal/fingerprint"
 	"github.com/tagmark-dev/tagmark/internal/route"
 	"github.com/tagmark-dev/tagmark/internal/rules"
 )
@@ -121,7 +120,7 @@ func scanLocalSettings(opts Options, now time.Time, clean *redactor) *SettingsRe
 	sc := opts.Rules.NewScanner()
 	hits := map[string]*hit{}
 	keysByFP := map[string]set{}
-	scanSettingsEntries(strs, sc, opts.Key, func(fp string, p rules.Match, group []rules.Match, entry settingsString) {
+	scanConfigEntries(strs, ".claude/settings.local.json", sc, opts.Key, func(fp string, p rules.Match, group []rules.Match, entry settingsString) {
 		h := hits[fp]
 		if h == nil {
 			h = newHit()
@@ -138,7 +137,9 @@ func scanLocalSettings(opts Options, now time.Time, clean *redactor) *SettingsRe
 		if keysByFP[fp] == nil {
 			keysByFP[fp] = set{}
 		}
-		keysByFP[fp].add(clean.label(entry.keyPath))
+	// Redact before truncating so a secret straddling maxKeyPathLen can never
+	// leak its prefix.
+	keysByFP[fp].add(truncateRunes(clean.configLabel(entry.keyPath), maxKeyPathLen))
 	})
 
 	for fp, h := range hits {
@@ -206,7 +207,7 @@ func locateLocalSettings(opts Options, filter locateFilter, now time.Time, sc *r
 	}
 	safeFile := clean.label(tilde(found.path, opts.Home))
 	var out []rawLoc
-	scanSettingsEntries(strs, sc, opts.Key, func(fp string, p rules.Match, _ []rules.Match, entry settingsString) {
+	scanConfigEntries(strs, ".claude/settings.local.json", sc, opts.Key, func(fp string, p rules.Match, _ []rules.Match, entry settingsString) {
 		if !filter.match(fp) {
 			return
 		}
@@ -217,7 +218,7 @@ func locateLocalSettings(opts Options, filter locateFilter, now time.Time, sc *r
 			File:        safeFile,
 			Line:        entry.line,
 			Source:      "settings_local",
-			FilePath:    clean.label(entry.keyPath),
+			FilePath:    truncateRunes(clean.configLabel(entry.keyPath), maxKeyPathLen),
 			Occurrences: 1,
 		}
 		if p.JWT != nil {
@@ -239,30 +240,10 @@ func locateLocalSettings(opts Options, filter locateFilter, now time.Time, sc *r
 
 type settingsString struct {
 	keyPath       string
+	parent        string // name of the table a property is in ("env", "headers")
 	text          string
 	minMatchStart int // ignore matches starting before this offset (property key prefix)
 	line          int
-}
-
-func scanSettingsEntries(entries []settingsString, sc *rules.Scanner, key fingerprint.Key, emit func(fp string, p rules.Match, group []rules.Match, entry settingsString)) {
-	for _, entry := range entries {
-		ms := sc.Find(entry.text, ".claude/settings.local.json")
-		if len(ms) == 0 {
-			continue
-		}
-		if entry.minMatchStart > 0 {
-			filtered := ms[:0]
-			for _, m := range ms {
-				if m.Start >= entry.minMatchStart {
-					filtered = append(filtered, m)
-				}
-			}
-			ms = filtered
-		}
-		forEachGroupedMatch(ms, entry.text, key, func(fp string, p rules.Match, group []rules.Match) {
-			emit(fp, p, group, entry)
-		})
-	}
 }
 
 func rawLineStrings(data []byte) []settingsString {
@@ -293,9 +274,12 @@ func extractSettingsStrings(data []byte) ([]settingsString, error) {
 		if len(stack) == 0 {
 			return "(root)"
 		}
+		// Keep full paths up to a generous ceiling so callers can redact any
+		// secret before truncating to maxKeyPathLen.
+		const maxRawKeyPathLen = 16384
 		var b strings.Builder
 		for _, f := range stack {
-			if b.Len() >= maxKeyPathLen {
+			if b.Len() >= maxRawKeyPathLen {
 				b.WriteString("...")
 				break
 			}
@@ -303,7 +287,7 @@ func extractSettingsStrings(data []byte) ([]settingsString, error) {
 				if b.Len() > 0 {
 					b.WriteByte('.')
 				}
-				rem := maxKeyPathLen - b.Len()
+				rem := maxRawKeyPathLen - b.Len()
 				if len(f.key) > rem {
 					b.WriteString(f.key[:rem])
 					b.WriteString("...")
@@ -375,8 +359,13 @@ func extractSettingsStrings(data []byte) ([]settingsString, error) {
 				if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
 					propKey := stack[len(stack)-1].key
 					if propKey != "" && len(propKey) <= 256 {
+						parent := ""
+						if len(stack) > 1 && stack[len(stack)-2].kind == '{' {
+							parent = stack[len(stack)-2].key
+						}
 						out = append(out, settingsString{
 							keyPath:       kp,
+							parent:        parent,
 							text:          propKey + "=" + v,
 							minMatchStart: len(propKey) + 1,
 							line:          line,

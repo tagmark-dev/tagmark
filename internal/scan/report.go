@@ -226,6 +226,8 @@ type ContextToCodeReport struct {
 	RepoPath        string                 `json:"repo_path"`
 	FilesScanned    int                    `json:"files_scanned"`
 	UnreadableFiles int                    `json:"unreadable_files,omitempty"`
+	LargeFiles      int                    `json:"large_files,omitempty"`     // over 1 MB, not read
+	SkippedFolders  []string               `json:"skipped_folders,omitempty"` // names of dependency and build folders, not read
 	Truncated       bool                   `json:"truncated,omitempty"`
 	Findings        []ContextToCodeFinding `json:"findings"`
 	Fix             *Fix                   `json:"fix,omitempty"`

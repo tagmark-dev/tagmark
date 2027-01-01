@@ -845,6 +845,54 @@ func TestInitRefusesAKeyTheServiceDoesNotAccept(t *testing.T) {
 	if cfg, _ := dir.LoadConfig(); cfg.APIKey != "" {
 		t.Error("a refused key was saved on a machine with no settings")
 	}
+	// Known failure: it said nothing was changed after writing the repo's
+	// settings.
+	if _, err := os.Stat(filepath.Join(repo, ".claude")); !os.IsNotExist(err) {
+		t.Errorf("a refused key still changed the repo (%v)", err)
+	}
+	// Also when the repo already has custom .claude/settings.json without hooks,
+	// a refused key must leave it byte-for-byte unchanged.
+	customRepo := t.TempDir()
+	customSettings := filepath.Join(customRepo, ".claude", "settings.json")
+	customBody := []byte("{\"permissions\":{\"allow\":[\"Bash(git status)\"]}}\n")
+	if err := os.MkdirAll(filepath.Dir(customSettings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customSettings, customBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAGMARK_API_KEY", "tmk_typo")
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"init", "--repo", customRepo, "--api-url", srv.URL}, &out, &errOut); code == 0 {
+		t.Fatal("refused key on repo with existing settings exited 0")
+	}
+	if gotBody, err := os.ReadFile(customSettings); err != nil || !bytes.Equal(gotBody, customBody) {
+		t.Errorf("refused key modified existing settings.json: err=%v body=%q", err, gotBody)
+	}
+	// Incomplete init (missing --api-url or missing TAGMARK_API_KEY) must also
+	// exit non-zero without touching the repo or saving machine config.
+	for _, tc := range []struct {
+		name string
+		key  string
+		args []string
+	}{
+		{"missing api-url", "tmk_typo", []string{"init", "--repo", customRepo}},
+		{"missing api-key", "", []string{"init", "--repo", customRepo, "--api-url", srv.URL}},
+	} {
+		t.Setenv("TAGMARK_API_KEY", tc.key)
+		out.Reset()
+		errOut.Reset()
+		if code := run(ctx, tc.args, &out, &errOut); code == 0 {
+			t.Errorf("%s: exited 0", tc.name)
+		}
+		if gotBody, err := os.ReadFile(customSettings); err != nil || !bytes.Equal(gotBody, customBody) {
+			t.Errorf("%s modified existing settings.json: err=%v body=%q", tc.name, err, gotBody)
+		}
+		if cfg, _ := dir.LoadConfig(); cfg.APIKey != "" || cfg.APIURL != "" {
+			t.Errorf("%s saved partial machine config: %+v", tc.name, cfg)
+		}
+	}
 
 	if code := init("tmk_first"); code != 0 {
 		t.Fatalf("init exited %d: %s", code, errOut.String())

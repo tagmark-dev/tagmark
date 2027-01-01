@@ -12,7 +12,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/tagmark-dev/tagmark/internal/fingerprint"
 	"github.com/tagmark-dev/tagmark/internal/route"
 	"github.com/tagmark-dev/tagmark/internal/rules"
 )
@@ -214,6 +213,21 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 		name  string
 	}
 	mcpMap := map[mcpKey]PostureMCP{}
+	mcpRaw := map[mcpKey]string{}
+	addMCP := func(rawName string, m PostureMCP) {
+		base := m.Name
+		k := mcpKey{scope: m.Scope, name: m.Name}
+		for n := 2; ; n++ {
+			prevRaw, exists := mcpRaw[k]
+			if !exists || prevRaw == rawName {
+				break
+			}
+			m.Name = fmt.Sprintf("%s (%d)", base, n)
+			k = mcpKey{scope: m.Scope, name: m.Name}
+		}
+		mcpMap[k] = m
+		mcpRaw[k] = rawName
+	}
 	routeSeen := map[string]bool{}
 
 	hasEnvDeny := false
@@ -322,7 +336,7 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 			}
 			// Redact before truncating so a secret straddling the length limit
 			// can never leak its prefix.
-			keysByFP[fp].add(truncateRunes(clean.label(entry.keyPath), maxKeyPathLen))
+			keysByFP[fp].add(truncateRunes(clean.configLabel(entry.keyPath), maxKeyPathLen))
 			rawPathsByFP[fp].add(entry.keyPath)
 		})
 
@@ -372,10 +386,11 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 		case "mcp":
 			var raw map[string]json.RawMessage
 			if json.Unmarshal(data, &raw) == nil {
-				for name, e := range parseMCPServerMap(raw["mcpServers"]) {
-					if m, ok := buildPostureMCP(name, t.scope, e, clean); ok {
+				servers := parseMCPServerMap(raw["mcpServers"])
+				for _, name := range sortedMapKeys(servers) {
+					if m, ok := buildPostureMCP(name, t.scope, servers[name], clean); ok {
 						m.HasPlaintextSecret = hasSecretUnderServer(activeSecretKeyPaths, "mcpServers", name)
-						mcpMap[mcpKey{scope: m.Scope, name: m.Name}] = m
+						addMCP(name, m)
 					}
 				}
 			}
@@ -383,10 +398,11 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 		case "claude_json":
 			var raw map[string]json.RawMessage
 			if json.Unmarshal(data, &raw) == nil {
-				for name, e := range parseMCPServerMap(raw["mcpServers"]) {
-					if m, ok := buildPostureMCP(name, "user", e, clean); ok {
+				servers := parseMCPServerMap(raw["mcpServers"])
+				for _, name := range sortedMapKeys(servers) {
+					if m, ok := buildPostureMCP(name, "user", servers[name], clean); ok {
 						m.HasPlaintextSecret = hasSecretUnderServer(activeSecretKeyPaths, "mcpServers", name)
-						mcpMap[mcpKey{scope: m.Scope, name: m.Name}] = m
+						addMCP(name, m)
 					}
 				}
 				if repoRoot != "" {
@@ -394,10 +410,11 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 					if json.Unmarshal(raw["projects"], &projects) == nil {
 						if proj, ok := projects[repoRoot]; ok {
 							prefix := "projects." + repoRoot + ".mcpServers"
-							for name, e := range parseMCPServerMap(proj["mcpServers"]) {
-								if m, ok := buildPostureMCP(name, "local", e, clean); ok {
+							localServers := parseMCPServerMap(proj["mcpServers"])
+							for _, name := range sortedMapKeys(localServers) {
+								if m, ok := buildPostureMCP(name, "local", localServers[name], clean); ok {
 									m.HasPlaintextSecret = hasSecretUnderServer(activeSecretKeyPaths, prefix, name)
-									mcpMap[mcpKey{scope: m.Scope, name: m.Name}] = m
+									addMCP(name, m)
 								}
 							}
 						}
@@ -481,8 +498,8 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 				}
 			}
 			if servers, ok := tree["mcp_servers"].(map[string]any); ok {
-				for name, rawSrv := range servers {
-					srvMap, ok := rawSrv.(map[string]any)
+				for _, name := range sortedMapKeys(servers) {
+					srvMap, ok := servers[name].(map[string]any)
 					if !ok {
 						continue
 					}
@@ -494,7 +511,7 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 					}
 					if m, ok := buildPostureMCP(name, t.scope, entry, clean); ok {
 						m.HasPlaintextSecret = hasSecretUnderServer(activeSecretKeyPaths, "mcp_servers", name)
-						mcpMap[mcpKey{scope: m.Scope, name: m.Name}] = m
+						addMCP(name, m)
 					}
 				}
 			}
@@ -514,7 +531,7 @@ func scanPosture(opts Options, now time.Time, clean *redactor, activeIgnore *Ign
 					} else {
 						cleaned = clean.label(cleaned)
 					}
-					prov := clean.label(provName)
+					prov := clean.configLabel(provName)
 					rk := "codex|" + t.scope + "|" + prov + "|" + cleaned
 					if !routeSeen[rk] {
 						routeSeen[rk] = true
@@ -732,7 +749,7 @@ func locatePostureConfigs(opts Options, filter locateFilter, now time.Time, sc *
 				File:        safeFile,
 				Line:        entry.line,
 				Source:      src,
-				FilePath:    truncateRunes(clean.label(entry.keyPath), maxKeyPathLen),
+				FilePath:    truncateRunes(clean.configLabel(entry.keyPath), maxKeyPathLen),
 				Occurrences: 1,
 			}
 			if p.JWT != nil {
@@ -748,27 +765,6 @@ func locatePostureConfigs(opts Options, filter locateFilter, now time.Time, sc *
 		})
 	}
 	return out, unreadableCount
-}
-
-func scanConfigEntries(entries []settingsString, fileHint string, sc *rules.Scanner, key fingerprint.Key, emit func(fp string, p rules.Match, group []rules.Match, entry settingsString)) {
-	for _, entry := range entries {
-		ms := sc.Find(entry.text, fileHint)
-		if len(ms) == 0 {
-			continue
-		}
-		if entry.minMatchStart > 0 {
-			filtered := ms[:0]
-			for _, m := range ms {
-				if m.Start >= entry.minMatchStart {
-					filtered = append(filtered, m)
-				}
-			}
-			ms = filtered
-		}
-		forEachGroupedMatch(ms, entry.text, key, func(fp string, p rules.Match, group []rules.Match) {
-			emit(fp, p, group, entry)
-		})
-	}
 }
 
 func sortConfigFindings(fs []SettingsFinding) {
@@ -857,12 +853,21 @@ func isWeakCodexShellPolicy(pol map[string]any) bool {
 	return strings.EqualFold(strings.TrimSpace(inherit), "all") && ignoreExcludes
 }
 
+func sortedMapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func buildPostureMCP(name, scope string, e mcpConfigEntry, clean *redactor) (PostureMCP, bool) {
 	if name == "" || len(name) > 100 {
 		return PostureMCP{}, false
 	}
 	m := PostureMCP{
-		Name:  clean.label(name),
+		Name:  clean.configLabel(name),
 		Scope: scope,
 	}
 	switch {
@@ -1039,8 +1044,8 @@ func extractTOMLStrings(data []byte) ([]settingsString, error) {
 	}
 
 	var out []settingsString
-	var walk func(prefix, leafKey string, v any, depth int) error
-	walk = func(prefix, leafKey string, v any, depth int) error {
+	var walk func(prefix, parent, leafKey string, v any, depth int) error
+	walk = func(prefix, parent, leafKey string, v any, depth int) error {
 		if depth > maxJSONDepth {
 			return fmt.Errorf("toml nesting exceeds maximum depth %d", maxJSONDepth)
 		}
@@ -1063,21 +1068,21 @@ func extractTOMLStrings(data []byte) ([]settingsString, error) {
 						line:    findLine(k, ""),
 					})
 				}
-				if err := walk(next, k, x[k], depth+1); err != nil {
+				if err := walk(next, leafKey, k, x[k], depth+1); err != nil {
 					return err
 				}
 			}
 		case []map[string]any:
 			for idx, item := range x {
 				next := fmt.Sprintf("%s[%d]", prefix, idx)
-				if err := walk(next, leafKey, item, depth+1); err != nil {
+				if err := walk(next, parent, leafKey, item, depth+1); err != nil {
 					return err
 				}
 			}
 		case []any:
 			for idx, item := range x {
 				next := fmt.Sprintf("%s[%d]", prefix, idx)
-				if err := walk(next, leafKey, item, depth+1); err != nil {
+				if err := walk(next, parent, leafKey, item, depth+1); err != nil {
 					return err
 				}
 			}
@@ -1090,6 +1095,7 @@ func extractTOMLStrings(data []byte) ([]settingsString, error) {
 				text := leafKey + "=" + x
 				out = append(out, settingsString{
 					keyPath:       prefix,
+					parent:        parent,
 					text:          text,
 					minMatchStart: len(leafKey) + 1,
 					line:          line,
@@ -1104,7 +1110,7 @@ func extractTOMLStrings(data []byte) ([]settingsString, error) {
 		}
 		return nil
 	}
-	if err := walk("", "", tree, 0); err != nil {
+	if err := walk("", "", "", tree, 0); err != nil {
 		return nil, err
 	}
 	return out, nil

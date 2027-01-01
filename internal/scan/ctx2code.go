@@ -38,6 +38,13 @@ var ctx2CodeSkipDirs = map[string]bool{
 	"__pycache__":  true,
 }
 
+// ctx2CodeOwnDirs are skipped folders omitted from SkippedFolders: VCS
+// metadata and agent folders (whose settings files the posture audit reads).
+// The report names every other skipped dependency or build folder.
+var ctx2CodeOwnDirs = map[string]bool{
+	".git": true, ".hg": true, ".svn": true, ".claude": true, ".codex": true,
+}
+
 func isLocalEnvFile(name string) bool {
 	low := strings.ToLower(name)
 	if low == ".env" {
@@ -102,6 +109,8 @@ func scanContextToCode(ctx context.Context, opts Options, transcriptNearMisses m
 	unreadableFiles := 0
 	var totalBytes int64
 	truncated := false
+	largeFiles := 0
+	skippedDirs := map[string]bool{}
 	anyTracked := false
 
 	walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
@@ -117,6 +126,9 @@ func scanContextToCode(ctx context.Context, opts Options, transcriptNearMisses m
 		}
 		if d.IsDir() {
 			if path != walkRoot && ctx2CodeSkipDirs[d.Name()] {
+				if !ctx2CodeOwnDirs[d.Name()] {
+					skippedDirs[d.Name()] = true
+				}
 				return filepath.SkipDir
 			}
 			return nil
@@ -133,7 +145,11 @@ func scanContextToCode(ctx context.Context, opts Options, transcriptNearMisses m
 			unreadableFiles++
 			return nil
 		}
-		if info.Size() == 0 || info.Size() > ctx2CodeMaxFileBytes {
+		if info.Size() == 0 {
+			return nil
+		}
+		if info.Size() > ctx2CodeMaxFileBytes {
+			largeFiles++
 			return nil
 		}
 		data, ok := route.ReadRegularBounded(path, ctx2CodeMaxFileBytes)
@@ -201,10 +217,15 @@ func scanContextToCode(ctx context.Context, opts Options, transcriptNearMisses m
 		unreadableFiles++
 	}
 
-	if len(findings) == 0 && !truncated && unreadableFiles == 0 {
+	if len(findings) == 0 && !truncated && unreadableFiles == 0 && largeFiles == 0 && len(skippedDirs) == 0 {
 		return nil, nil
 	}
 
+	var skipped []string
+	for name := range skippedDirs {
+		skipped = append(skipped, name)
+	}
+	sort.Strings(skipped)
 	sort.Slice(findings, func(i, j int) bool {
 		ti := findings[i].GitStatus == "tracked"
 		tj := findings[j].GitStatus == "tracked"
@@ -239,6 +260,8 @@ func scanContextToCode(ctx context.Context, opts Options, transcriptNearMisses m
 		RepoPath:        clean.label(tilde(repoRoot, opts.Home)),
 		FilesScanned:    filesScanned,
 		UnreadableFiles: unreadableFiles,
+		LargeFiles:      largeFiles,
+		SkippedFolders:  skipped,
 		Truncated:       truncated,
 		Findings:        findings,
 		Fix:             fix,

@@ -16,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/tagmark-dev/tagmark/internal/rules"
+	"github.com/tagmark-dev/tagmark/internal/scan"
 )
 
 const watchAllowlistFile = "watch-allowlist.toml"
@@ -150,7 +151,7 @@ func ValidateAllowReason(reason string, set *rules.Set) error {
 	}
 	if set != nil {
 		sc := set.NewScanner()
-		if len(sc.Find(reason, "")) > 0 {
+		if scan.ReasonHoldsSecret(reason, sc) {
 			return errors.New("reason looks like it contains a secret value; describe the host without pasting credentials")
 		}
 	}

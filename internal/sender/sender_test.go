@@ -291,3 +291,34 @@ func TestRunReplacesPooledCanariesNoSessionCanClaim(t *testing.T) {
 		t.Errorf("a session start finds no canary: %+v ok=%v err=%v", c, ok, err)
 	}
 }
+
+// Pre-upgrade events already sitting in the local queue must be re-scrubbed
+// before transmission so secrets in old branch/repo/MCP names never leave.
+func TestRunScrubsPreUpgradeQueuedEventNames(t *testing.T) {
+	f := &fake{}
+	dir, _ := setup(t, f)
+	const body = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5"
+	gh := "ghp_" + body
+	stripe := "sk_live_" + body[:24]
+	if err := dir.Enqueue(state.Event{
+		Type:      "session_start",
+		At:        time.Now(),
+		SessionID: "old-s1",
+		Agent:     "claude-code",
+		Repo:      "local/work-" + stripe + "-old",
+		Branch:    "fix/" + gh,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), dir, "test")
+	if err != nil || res.Sent != 1 || len(f.events) != 1 {
+		t.Fatalf("sent=%d received=%d err=%v", res.Sent, len(f.events), err)
+	}
+	ev := f.events[0]
+	if strings.Contains(ev.Repo+ev.Branch, body[:16]) {
+		t.Errorf("sender transmitted unredacted pre-upgrade event: %+v", ev)
+	}
+	if ev.Repo != "local/work-[redacted]-old" || ev.Branch != "fix/[redacted]" {
+		t.Errorf("unexpected redacted fields: repo=%q branch=%q", ev.Repo, ev.Branch)
+	}
+}

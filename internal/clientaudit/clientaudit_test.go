@@ -420,6 +420,18 @@ func TestSingleQuotedMinifiedJSURLsAndRedaction(t *testing.T) {
 	if overlapped != "prefix-[redacted]-suffix" {
 		t.Errorf("overlapping spans leaked bytes: got %q, want %q", overlapped, "prefix-[redacted]-suffix")
 	}
+
+	// Prefixed secrets joined with _ or - in paths must be redacted without
+	// breaking the rule's own prefix delimiter.
+	stripe := "sk_live_" + "aB3dE5fG7hI9jK1lM3nO5pQ7"
+	for _, tc := range []struct{ in, want string }{
+		{"/Users/dev/work_" + ghSecret + "_old/app.js", "/Users/dev/work_[redacted]_old/app.js"},
+		{"/Users/dev/fix-" + stripe + "-v2/index.js", "/Users/dev/fix-[redacted]-v2/index.js"},
+	} {
+		if got := col.redactPath(tc.in); got != tc.want {
+			t.Errorf("redactPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
 
 func TestUmberFinchUpdateLifecycleAndMultiASAR(t *testing.T) {

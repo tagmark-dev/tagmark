@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/tagmark-dev/tagmark/internal/route"
+	"github.com/tagmark-dev/tagmark/internal/rules"
 	"github.com/tagmark-dev/tagmark/internal/state"
 )
 
@@ -126,6 +128,10 @@ func Run(event string, stdin io.Reader, stdout io.Writer, env Env) {
 		if ok {
 			ev.CanaryID = canary.ID
 		}
+		stage = "check names"
+		if !CleanNames(&ev) {
+			fail()
+		}
 		stage = "queue session start"
 		if err := enqueue(ev); err != nil {
 			fail()
@@ -170,6 +176,11 @@ func Run(event string, stdin io.Reader, stdout io.Writer, env Env) {
 			}
 			ev.Commit = git(project, "rev-parse", "HEAD")
 		}
+		stage = "check names"
+		if !CleanNames(&ev) {
+			fail()
+		}
+		stage = "queue session end"
 		if err := enqueue(ev); err != nil {
 			fail()
 		}
@@ -178,6 +189,48 @@ func Run(event string, stdin io.Reader, stdout io.Writer, env Env) {
 		stage = "unknown event"
 		fail()
 	}
+}
+
+// CleanNames takes secrets out of the names an event carries. People choose
+// these names (a branch, a folder, an MCP server), and a token can end up in
+// one; the queue and the service must not get it. What a rule recognises is
+// replaced. If the rules cannot be loaded no name is known to be free of
+// secrets, so every one is replaced, and it returns false.
+func CleanNames(ev *state.Event) bool {
+	name := func(string) string { return rules.Redacted }
+	set, err := rules.Default()
+	if err == nil {
+		name = set.NewScanner().RedactName
+	}
+	clean := func(s *string) {
+		if *s != "" {
+			*s = name(*s)
+		}
+	}
+	clean(&ev.Repo)
+	clean(&ev.Branch)
+	if ev.Route != nil && name(ev.Route.BaseURL) != ev.Route.BaseURL {
+		// Part of a host name would not be a route's name any more.
+		ev.Route = &route.Route{Provider: "custom", BaseURL: "unknown://unparseable"}
+	}
+	used := map[string]bool{}
+	for i := range ev.MCPServers {
+		m := &ev.MCPServers[i]
+		clean(&m.Name)
+		clean(&m.Package)
+		clean(&m.Version)
+		if m.Endpoint != "" && name(m.Endpoint) != m.Endpoint {
+			m.Endpoint = ""
+		}
+		// The service keeps one server per name in a session, so two names
+		// that now read the same are told apart.
+		base := m.Name
+		for n := 2; used[m.Name]; n++ {
+			m.Name = fmt.Sprintf("%s (%d)", base, n)
+		}
+		used[m.Name] = true
+	}
+	return err == nil
 }
 
 // claudeJSON is Claude Code's own config file, which holds user- and

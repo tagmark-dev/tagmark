@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tagmark-dev/tagmark/internal/hook"
 	"github.com/tagmark-dev/tagmark/internal/state"
 )
 
@@ -224,7 +225,11 @@ func (c *client) drain(ctx context.Context, dir state.Dir, res *Result) error {
 func (c *client) ship(ctx context.Context, dir state.Dir, batch []state.Queued, res *Result) error {
 	events := make([]state.Event, len(batch))
 	for i, q := range batch {
-		events[i] = q.Event
+		ev := q.Event
+		// Re-scrub names before sending so events queued by an older client
+		// before an upgrade still obey the current redaction rules.
+		hook.CleanNames(&ev)
+		events[i] = ev
 	}
 	var reply struct {
 		Rejected []struct {

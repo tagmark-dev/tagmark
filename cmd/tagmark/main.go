@@ -37,7 +37,7 @@ import (
 )
 
 // version is set at release time with -ldflags.
-var version = "0.3.0-dev"
+var version = "0.3.1-dev"
 
 const usage = `Usage:
   tagmark scan [--path DIR] [--codex-path DIR] [--repo DIR] [--locate all|FP[,FP...]]
@@ -67,12 +67,14 @@ const usage = `Usage:
 
 scan reads Claude Code and Codex transcripts on this machine, audits local agent/MCP
 configs and guardrails, and checks whether transcript secrets landed in repo files.
-It runs offline and never prints, stores or sends a secret value.
+It runs offline and shows the secrets it finds only as fingerprints. It knows providers'
+key formats; it does not look for passwords or keys with no known format in transcripts.
 Use --locate all --context to audit every finding with redacted surrounding lines.
 
 init and send connect to the Tagmark hosted beta (https://tagmark.dev) to plant
 per-session canaries and alert when context escapes. Hooks do local work only;
-prompts, code and secret values never leave your machine.
+prompts and code never leave your machine, and names are checked for known
+secret formats before they are sent.
 `
 
 func main() {
@@ -432,16 +434,6 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(fmt.Errorf("%s is not a folder", *repo))
 	}
 
-	path, changed, err := setup.Repo(*repo)
-	if err != nil {
-		return fail(err)
-	}
-	if changed {
-		fmt.Fprintf(stdout, "Repo:    wrote %s (session hooks, deny rules for .env reads). Commit it so everyone who pulls is covered.\n", path)
-	} else {
-		fmt.Fprintf(stdout, "Repo:    %s already has Tagmark's hooks and deny rules.\n", path)
-	}
-
 	home, err := fingerprint.DefaultDir()
 	if err != nil {
 		return fail(err)
@@ -454,26 +446,39 @@ func runInit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	// Ask the service which org the key belongs to. A replaced key for the
+	// Ask the service which org the key belongs to, before anything is
+	// written, in the repo or on the machine. A replaced key for the
 	// same org keeps what is queued; any other new key may be another org's,
 	// which must not get it (setup.Plan).
 	orgID := ""
 	next, _ := setup.Plan(before, *apiURL, apiKey, "")
-	if next.Ready() {
-		orgID, err = sender.Org(ctx, next, version)
-		// A key the service itself turns down is not saved: with it the
-		// machine would report nothing, and saving it would discard what
-		// the machine holds for the key that works. A service that cannot
-		// be reached says nothing about the key, so init carries on.
-		if errors.Is(err, sender.ErrKeyRefused) {
-			kept := "This machine is still not set up"
-			if before.Ready() {
-				kept = "This machine keeps the settings it had"
-			}
-			fmt.Fprintf(stderr, "Machine: the service did not accept the API key, so nothing was changed. %s. Check TAGMARK_API_KEY (a client key starts with tmk_) and run init again.\n", kept)
-			return 1
-		}
+	if !next.Ready() {
+		fmt.Fprintf(stderr, "Machine: not set up yet. Run init again with --api-url and TAGMARK_API_KEY; nothing was changed in the repo or on this machine.\n")
+		return 1
 	}
+	orgID, err = sender.Org(ctx, next, version)
+	// A key the service itself turns down is not saved: with it the
+	// machine would report nothing, and saving it would discard what
+	// the machine holds for the key that works. A service that cannot
+	// be reached says nothing about the key, so init carries on.
+	if errors.Is(err, sender.ErrKeyRefused) {
+		kept := "This machine is still not set up"
+		if before.Ready() {
+			kept = "This machine keeps the settings it had"
+		}
+		fmt.Fprintf(stderr, "Machine: the service did not accept the API key, so nothing was changed, in the repo or on this machine. %s. Check TAGMARK_API_KEY (a client key starts with tmk_) and run init again.\n", kept)
+		return 1
+	}
+	path, changed, err := setup.Repo(*repo)
+	if err != nil {
+		return fail(err)
+	}
+	if changed {
+		fmt.Fprintf(stdout, "Repo:    wrote %s (session hooks, deny rules for .env reads). Commit it so everyone who pulls is covered.\n", path)
+	} else {
+		fmt.Fprintf(stdout, "Repo:    %s already has Tagmark's hooks and deny rules.\n", path)
+	}
+
 	// Give the old org a last chance to take its queue; whatever is left is
 	// discarded with the old key.
 	if _, forget := setup.Plan(before, *apiURL, apiKey, orgID); forget && before.Ready() {
@@ -549,7 +554,7 @@ and diffs updates against local snapshots in $TAGMARK_HOME/clients/.
 client watch monitors running AI client PIDs without root (ps/lsof on macOS,
 /proc on Linux) for unexpected external egress, localhost port probing, and idle
 beacons. Add --proxy for an opt-in loopback-only HTTP CONNECT proxy (no TLS MITM)
-that gives exact hostname attribution and zero polling gaps. Configured MCP server
+that gives exact hostnames, with no gaps between polls. Configured MCP server
 hosts and saved watch-allowlist.toml entries are applied automatically unless
 --no-allowlist is passed.
 `

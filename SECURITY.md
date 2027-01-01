@@ -26,7 +26,7 @@ We aim to acknowledge reports within 2 business days and to share a fix timeline
 
 ## Commitments
 
-- `tagmark scan` runs offline and never prints, stores or sends a secret value.
+- `tagmark scan` runs offline, and shows the secrets it finds only as fingerprints.
 - The client never holds or uses model credentials, and never sends prompts or code.
 - Hooks never block on the network and fail open.
 

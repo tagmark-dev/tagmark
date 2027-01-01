@@ -1,6 +1,11 @@
-# Rules Tagmark adds to the vendored Gitleaks set. Keep this short: only
-# provider-specific formats that Gitleaks lacks and that the public-by-design
-# list needs a secret counterpart for.
+# Rules Tagmark adds to the vendored Gitleaks set. Only provider-specific
+# formats, each with a prefix of its own: AI providers and the services
+# agents are often given keys for that Gitleaks 8.30.1 does not know, and
+# secret counterparts the public-by-design list needs. Nothing here may match
+# on a variable's name alone (that is generic-api-key again).
+#
+# Formats checked 2026-12-31 against OpenRouter's, Tailscale's and Vercel's
+# docs and TruffleHog's detectors for Groq, xAI, Replicate and Resend.
 
 [[rules]]
 id = "supabase-secret-key"
@@ -8,3 +13,54 @@ description = "Supabase secret API key (the server-side counterpart of sb_publis
 regex = '''\b(sb_secret_[a-zA-Z0-9_-]{20,64})'''
 entropy = 3
 keywords = ["sb_secret_"]
+
+[[rules]]
+id = "openrouter-api-key"
+description = "OpenRouter API key."
+regex = '''\b(sk-or-v1-[0-9a-f]{64})\b'''
+entropy = 3
+keywords = ["sk-or-v1-"]
+
+[[rules]]
+id = "groq-api-key"
+description = "Groq API key."
+regex = '''\b(gsk_[a-zA-Z0-9]{52})\b'''
+entropy = 3.5
+keywords = ["gsk_"]
+
+[[rules]]
+id = "xai-api-key"
+description = "xAI API key."
+regex = '''\b(xai-[a-zA-Z0-9_]{80})\b'''
+entropy = 3.5
+keywords = ["xai-"]
+
+[[rules]]
+id = "replicate-api-token"
+description = "Replicate API token."
+regex = '''\b(r8_[a-zA-Z0-9_-]{37})(?:[^a-zA-Z0-9_-]|$)'''
+entropy = 3.5
+keywords = ["r8_"]
+
+[[rules]]
+id = "resend-api-key"
+description = "Resend API key."
+regex = '''\b(re_[a-zA-Z0-9]{8}_[a-zA-Z0-9]{24})\b'''
+entropy = 3.5
+keywords = ["re_"]
+
+# Personal, integration, app access, app refresh and AI Gateway tokens. Vercel
+# does not publish the length, so this takes a minimum.
+[[rules]]
+id = "vercel-token"
+description = "Vercel access token or AI Gateway key."
+regex = '''\b(vc[piark]_[a-zA-Z0-9]{24,128})\b'''
+entropy = 3.5
+keywords = ["vcp_", "vci_", "vca_", "vcr_", "vck_"]
+
+[[rules]]
+id = "tailscale-key"
+description = "Tailscale auth, API, OAuth client, SCIM or webhook key."
+regex = '''\b(tskey-(?:auth|api|client|scim|webhook)-[a-zA-Z0-9]{6,32}-[a-zA-Z0-9]{16,64})\b'''
+entropy = 3
+keywords = ["tskey-"]

@@ -280,31 +280,11 @@ func (c *endpointCollector) add(kind, value, host, safeSource string) bool {
 	return true
 }
 
-// redactPath scrubs secrets that may be bounded by filesystem path delimiters
-// (such as `/` or `\`, which some Gitleaks rules don't treat as whitespace).
+// redactPath scrubs secrets that may be bounded by filesystem path or word
+// delimiters (such as `/`, `\`, `-`, or `_`), reusing rules.Scanner.RedactName
+// so prefixed rules like ghp_/sk_live_/sk-ant- are never broken.
 func (c *endpointCollector) redactPath(s string) string {
-	if c.scanner == nil || s == "" {
-		return s
-	}
-	s = c.redact(s)
-	// Also test with path delimiters replaced by spaces so rules requiring
-	// whitespace/word boundaries catch secrets embedded in path segments.
-	alt := replacePathDelims(s)
-	if alt != s && len(c.scanner.Find(alt, "")) > 0 {
-		return redactSpans(s, c.scanner.Find(alt, ""))
-	}
-	return s
-}
-
-func replacePathDelims(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '/', '\\', ':', '-', '_':
-			return ' '
-		default:
-			return r
-		}
-	}, s)
+	return c.redact(s)
 }
 
 func (c *endpointCollector) redact(s string) string {
@@ -314,53 +294,26 @@ func (c *endpointCollector) redact(s string) string {
 	if _, ok := c.cleanSeen[s]; ok {
 		return s
 	}
-	matches := c.scanner.Find(s, "")
-	if len(matches) == 0 {
+	out := c.scanner.RedactName(s)
+	if out == s {
 		if len(c.cleanSeen) < 20000 {
 			c.cleanSeen[s] = struct{}{}
 		}
 		return s
 	}
-	return redactSpans(s, matches)
+	return out
 }
 
 // redactSpans merges overlapping or touching match intervals and replaces each
 // merged span with "[redacted]" so overlapping rule matches never leak tail bytes.
 func redactSpans(s string, matches []rules.Match) string {
-	type span struct{ start, end int }
-	spans := make([]span, 0, len(matches))
+	spans := make([][2]int, 0, len(matches))
 	for _, m := range matches {
 		if m.Start >= 0 && m.End > m.Start && m.End <= len(s) {
-			spans = append(spans, span{m.Start, m.End})
+			spans = append(spans, [2]int{m.Start, m.End})
 		}
 	}
-	if len(spans) == 0 {
-		return s
-	}
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
-		}
-		return spans[i].end > spans[j].end
-	})
-	merged := spans[:0]
-	for _, sp := range spans {
-		if len(merged) == 0 || sp.start > merged[len(merged)-1].end {
-			merged = append(merged, sp)
-		} else if sp.end > merged[len(merged)-1].end {
-			merged[len(merged)-1].end = sp.end
-		}
-	}
-
-	var b strings.Builder
-	cursor := 0
-	for _, sp := range merged {
-		b.WriteString(s[cursor:sp.start])
-		b.WriteString("[redacted]")
-		cursor = sp.end
-	}
-	b.WriteString(s[cursor:])
-	return b.String()
+	return rules.Cut(s, spans)
 }
 
 func (c *endpointCollector) sorted() []Endpoint {

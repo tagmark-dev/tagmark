@@ -34,7 +34,7 @@ A safety net. It tells you when context your AI coding agents sent out has been 
 
 ### `tagmark scan`
 
-Nothing. It runs offline. Output stays on your machine and never contains a secret value.
+Nothing. It runs offline, and output stays on your machine. Secrets it finds are shown only as keyed fingerprints. `--context` also shows the plain words around a finding and masks the rest of the line; a password that reads like ordinary words can still show there. Transcripts are checked for known key formats, not for passwords, connection strings or keys with no known format.
 
 ### `tagmark client audit`
 
@@ -48,12 +48,17 @@ Nothing to Tagmark. Passive mode (`internal/clientwatch`) reads local user-owned
 
 | Sent | Never sent |
 | --- | --- |
-| Session ID, start and end times, agent and version | Prompts or model responses |
+| Session ID, start and end times, agent name | Prompts or model responses |
+| Machine ID: a random ID made by `tagmark init` | Your host name or user name as fields of their own |
+| Settings hash: a hash of the repo's `.claude/settings.json` | The settings themselves |
 | Repo identifier, branch and commit at session end | Source code or file contents |
-| Route: provider or router base URL (scheme, host and port; never the path; the service cuts anything more an older client sent before storing it), configured MCP servers | Secret values (near misses are keyed fingerprints; the key stays on your machine) |
+| Route: provider or router base URL (scheme, host and port; never the path; the service cuts anything more an older client sent before storing it), configured MCP servers | Secrets found by `tagmark scan`, as values or as fingerprints |
 | The canary minted for the session | Model credentials or API keys |
-| Near-miss metadata: type, fingerprint, source (file read, shell output, MCP result, typed), repo | Anything from your shell environment beyond the above |
-| Hook errors and client version | |
+| Hook errors (which step failed, never the error text) and client version | Anything from your shell environment beyond the above |
+
+Repo, branch and MCP server names are checked for known secret formats on your machine, and a match is cut before the report is queued. A secret with no known format, such as a password someone put in a branch name, is not recognised and would be sent.
+
+Near misses are not sent today. When hooks report them (v1), that will be metadata only: type, keyed fingerprint, source and repo. The key stays on your machine.
 
 `tagmark init` also asks the service which org your API key belongs to and keeps the answer, an opaque ID, in `config.toml`. The request carries the key and nothing about your machine. When you replace a key, `init` uses the ID to tell a new key for the same org, which keeps the reports still waiting to be sent, from another org's key. With another org's key, or when the service cannot say, everything held for the old key is discarded and never sent with the new one. `config.toml` also holds an `epoch`, a random ID that changes when that happens; each waiting report is marked with it on disk so that one written by a hook that was already running is discarded too. The epoch never leaves your machine.
 
@@ -75,10 +80,10 @@ The probe sends the route one short request holding only a canary, with no tools
 
 ## Evidence levels
 
-Every number Tagmark shows is labelled:
+Tagmark separates three kinds of evidence (the sessions page does not label every figure with its kind yet):
 
 - **Observed:** seen by Tagmark's own infrastructure (a canary firing). A developer can't erase it afterwards.
-- **Client-reported:** sent by the client on the developer's machine (near misses, coverage).
+- **Client-reported:** sent by the client on the developer's machine (sessions, routes and hook errors today; near misses and coverage once hooks report them).
 - **Not evaluated:** Tagmark had no way to observe it.
 
 ## Known limits

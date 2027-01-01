@@ -49,38 +49,69 @@ type jwtClaims struct {
 	Exp  float64 `json:"exp"`
 }
 
+var emailClaimRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+
 // SafeJWTClaims returns a short human-readable summary of allowlisted
 // structural claims (iss, role, aud, exp) from a JWT payload for local triage.
-// It never includes sub, email, name, ref, or arbitrary custom claims.
+// It never includes sub, email, name, ref, or arbitrary custom claims, and
+// scrubs credentials, URL userinfo/queries, and emails before truncating.
 func SafeJWTClaims(token string, now time.Time) string {
 	info, c := parseJWT(token)
 	if !info.Parsed {
 		return ""
 	}
-	trunc := func(s string) string {
+	var sc *Scanner
+	if set, err := Default(); err == nil {
+		sc = set.NewScanner()
+	}
+	cleanClaim := func(s string) string {
 		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+		// Strip URL userinfo, query strings, and fragments before checking
+		// for secrets so credentials in issuer/audience URLs never print.
+		if u := urlRE.FindStringSubmatchIndex(s); u != nil && u[0] == 0 && (u[1] == len(s) || s[u[1]] == '#') {
+			var b strings.Builder
+			b.WriteString(s[u[2]:u[3]])
+			b.WriteString("://")
+			b.WriteString(s[u[6]:u[7]])
+			b.WriteString(s[u[8]:u[9]])
+			s = b.String()
+		}
+		var spans [][2]int
+		if sc != nil {
+			spans = append(spans, sc.NameSpans(s)...)
+		}
+		for _, m := range FindConfig(ConfigEntry{Value: s}) {
+			spans = append(spans, [2]int{m.Start, m.End})
+		}
+		for _, loc := range emailClaimRE.FindAllStringIndex(s, -1) {
+			spans = append(spans, [2]int{loc[0], loc[1]})
+		}
+		s = Cut(s, spans)
 		if len(s) > 48 {
 			return s[:45] + "..."
 		}
 		return s
 	}
 	var parts []string
-	if s := trunc(c.Iss); s != "" {
+	if s := cleanClaim(c.Iss); s != "" {
 		parts = append(parts, "iss="+s)
 	}
-	if s := trunc(c.Role); s != "" {
+	if s := cleanClaim(c.Role); s != "" {
 		parts = append(parts, "role="+s)
 	}
 	switch a := c.Aud.(type) {
 	case string:
-		if s := trunc(a); s != "" {
+		if s := cleanClaim(a); s != "" {
 			parts = append(parts, "aud="+s)
 		}
 	case []any:
 		var vals []string
 		for _, item := range a {
 			if s, ok := item.(string); ok {
-				if t := trunc(s); t != "" {
+				if t := cleanClaim(s); t != "" {
 					vals = append(vals, t)
 					if len(vals) == 2 {
 						break

@@ -23,8 +23,8 @@ const MinLocatePrefix = 6
 // LocateReport holds the transcript file and line locations for one or more
 // queried fingerprint prefixes (or all findings). Unless IncludeContext is
 // requested, it carries metadata only; when IncludeContext is true, Context
-// carries a short single-line snippet with every matched secret replaced by
-// [REDACTED].
+// carries a short single-line snippet showing plain words only, with matched
+// secrets replaced by [REDACTED] and other non-plain text masked as ***.
 type LocateReport struct {
 	SchemaVersion  int                `json:"schema_version"`
 	Tool           ToolInfo           `json:"tool"`
@@ -502,15 +502,15 @@ func locateFile(filePath, sessionID string, filter locateFilter, includeCtx bool
 }
 
 // extractRedactedContext returns a short single-line snippet around
-// text[start:end] with the target match and every other rule-matched secret
-// (including any partially-clipped secret overlapping the window edge)
-// replaced by "[REDACTED]".
+// text[start:end] showing plain words only: the target match and any other
+// rule-matched secret (including partially-clipped ones) become "[REDACTED]",
+// and any other non-plain or credential-labelled text becomes "***".
 func extractRedactedContext(text string, start, end int, sc *rules.Scanner) string {
 	if start < 0 || end < start || end > len(text) {
 		return ""
 	}
 	const margin = 48
-	const scanPad = 256
+	const scanPad = 4096
 
 	// Restrict to the single line holding the match.
 	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
@@ -550,34 +550,17 @@ func extractRedactedContext(text string, start, end int, sc *rules.Scanner) stri
 	}
 	wide := text[scanStart:scanEnd]
 
-	rawSpans := [][2]int{{start - scanStart, end - scanStart}}
+	found := [][2]int{{start - scanStart, end - scanStart}}
 	for _, m := range sc.Find(wide, "") {
-		rawSpans = append(rawSpans, [2]int{m.Start, m.End})
+		found = append(found, [2]int{m.Start, m.End})
 	}
-	if alt := replacePathDelims(wide); alt != wide {
+	if alt := rules.SpaceDelims(wide, rules.PathDelims); alt != wide {
 		for _, m := range sc.Find(alt, "") {
-			rawSpans = append(rawSpans, [2]int{m.Start, m.End})
+			found = append(found, [2]int{m.Start, m.End})
 		}
 	}
-
-	winOff := winStart - scanStart
-	winLen := winEnd - winStart
-	var spans [][2]int
-	for _, sp := range rawSpans {
-		s, e := sp[0]-winOff, sp[1]-winOff
-		if e <= 0 || s >= winLen {
-			continue
-		}
-		if s < 0 {
-			s = 0
-		}
-		if e > winLen {
-			e = winLen
-		}
-		spans = append(spans, [2]int{s, e})
-	}
-
-	snippet := cutWith(text[winStart:winEnd], spans, "[REDACTED]")
+	class := maskClasses(wide, found)
+	snippet := renderMasked(wide, class, winStart-scanStart, winEnd-scanStart)
 	snippet = collapseSnippetWhitespace(snippet)
 	if winStart > lineStart {
 		snippet = "…" + snippet
@@ -586,26 +569,6 @@ func extractRedactedContext(text string, start, end int, sc *rules.Scanner) stri
 		snippet += "…"
 	}
 	return snippet
-}
-
-func cutWith(s string, spans [][2]int, repl string) string {
-	if len(spans) == 0 {
-		return s
-	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
-	var b strings.Builder
-	at := 0
-	for i, sp := range spans {
-		if i == 0 || sp[0] > at {
-			b.WriteString(s[at:sp[0]])
-			b.WriteString(repl)
-		}
-		if sp[1] > at {
-			at = sp[1]
-		}
-	}
-	b.WriteString(s[at:])
-	return b.String()
 }
 
 func collapseSnippetWhitespace(s string) string {

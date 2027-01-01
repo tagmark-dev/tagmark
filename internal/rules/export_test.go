@@ -13,15 +13,34 @@ func LoadForTest(filter bool, docs ...string) (*Set, error) { return load(filter
 // EmbeddedGitleaksTOML is the vendored rules document.
 func EmbeddedGitleaksTOML() string { return gitleaksTOML }
 
-// IsPublicDetector reports whether id is a Tagmark-only detector, which
-// the parity test leaves out of the comparison with Gitleaks.
+// IsTagmarkOnly reports whether id is a rule Gitleaks does not have (one from
+// tagmark.toml or a public-key detector), which the parity test leaves out of
+// the comparison.
 func (s *Set) IsTagmarkOnly(id string) bool {
+	for _, own := range OwnRules() {
+		if own == id {
+			return true
+		}
+	}
 	for _, r := range s.rules {
 		if r.id == id {
-			return r.public || id == "supabase-secret-key"
+			return r.public
 		}
 	}
 	return false
+}
+
+// OwnRules returns the IDs in data/tagmark.toml.
+func OwnRules() []string {
+	var cfg fileConfig
+	if _, err := toml.Decode(tagmarkTOML, &cfg); err != nil {
+		panic(err)
+	}
+	var ids []string
+	for _, rc := range cfg.Rules {
+		ids = append(ids, rc.ID)
+	}
+	return ids
 }
 
 // Overrides returns the three lists in data/overrides.toml.

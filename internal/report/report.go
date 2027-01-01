@@ -347,7 +347,7 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 		}
 		writeLocalSettings(&b, ls, st)
 	}
-	if c2c := r.ContextToCode; c2c != nil && (len(c2c.Findings) > 0 || c2c.Truncated || c2c.UnreadableFiles > 0) {
+	if c2c := r.ContextToCode; c2c != nil && (len(c2c.Findings) > 0 || c2c.FilesScanned > 0 || c2c.Truncated || c2c.UnreadableFiles > 0 || c2c.LargeFiles > 0 || len(c2c.SkippedFolders) > 0) {
 		if len(c2c.Findings) > 0 {
 			hasLocateTargets = true
 		}
@@ -362,12 +362,12 @@ func TextWithOptions(w io.Writer, r *scan.Report, opts TextOptions) error {
 		writePosture(&b, p, st)
 	}
 	if hasLocateTargets {
-		fmt.Fprintf(&b, "\n%s Run %s (or %s) to inspect redacted context without printing secret values.\n",
+		fmt.Fprintf(&b, "\n%s Run %s (or %s) to see the redacted text around each finding.\n",
 			st.cyanBold("Tip:"),
 			st.cyan("tagmark scan --locate <fingerprint> --context"),
 			st.cyan("--locate all --context"))
 	}
-	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
+	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). Secrets found are shown only as fingerprints.", r.Fingerprint.KeyID)) + "\n")
 
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -472,6 +472,9 @@ func writeContextToCode(b *strings.Builder, c2c *scan.ContextToCodeReport, st st
 		}
 	} else {
 		fmt.Fprintf(b, "\n%s\n", st.bold("Context to code ("+safeRepo+")"))
+		if c2c.FilesScanned > 0 {
+			fmt.Fprintf(b, "  %s\n", st.dim(fmt.Sprintf("No matches in %s checked.", plural(c2c.FilesScanned, "repo file", "repo files"))))
+		}
 	}
 	var notes []string
 	if c2c.Truncated {
@@ -480,8 +483,14 @@ func writeContextToCode(b *strings.Builder, c2c *scan.ContextToCodeReport, st st
 	if c2c.UnreadableFiles > 0 {
 		notes = append(notes, plural(c2c.UnreadableFiles, "unreadable file", "unreadable files"))
 	}
+	if c2c.LargeFiles > 0 {
+		notes = append(notes, plural(c2c.LargeFiles, "file over 1 MB", "files over 1 MB"))
+	}
+	if len(c2c.SkippedFolders) > 0 {
+		notes = append(notes, "folders named "+strings.Join(c2c.SkippedFolders, ", "))
+	}
 	if len(notes) > 0 {
-		fmt.Fprintf(b, "  %s\n", st.dim("Not evaluated: "+strings.Join(notes, ", ")))
+		fmt.Fprintf(b, "  %s\n", st.dim(wrapWords("Not evaluated: "+strings.Join(notes, ", "), 78, 78, "  ")))
 	}
 }
 
@@ -780,7 +789,7 @@ func selectExamples(locs []scan.Location, limit int) []scan.Location {
 }
 
 // LocateText writes a grouped terminal audit report of file and line locations
-// (and optional redacted context snippets). It never prints a secret value.
+// (and optional redacted context snippets). It never prints a matched secret.
 func LocateText(w io.Writer, r *scan.LocateReport) error {
 	st := newStyler(w)
 	var b strings.Builder
@@ -823,7 +832,7 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 			fmt.Fprintf(&b, "\n%s\n", st.bold(fmt.Sprintf("No matches found for fingerprint prefix %s in the evaluated files.", r.Query)))
 		}
 		b.WriteString(st.dim("That covers only files currently evaluated on this machine, not deleted transcripts or other machines.") + "\n")
-		b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
+		b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). Secrets found are shown only as fingerprints.", r.Fingerprint.KeyID)) + "\n")
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
@@ -962,9 +971,9 @@ func LocateText(w io.Writer, r *scan.LocateReport) error {
 	}
 
 	if r.IncludeContext {
-		b.WriteString("\n" + st.dim("Context snippets replace every matched secret with [REDACTED], but may show nearby unrecognised text from the same line. Keep output local.") + "\n")
+		b.WriteString("\n" + st.dim("Context shows plain words only: matched secrets become [REDACTED] and anything else unusual becomes ***. A password that reads like ordinary words can still show. Keep output local.") + "\n")
 	}
-	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). No secret value is shown or stored.", r.Fingerprint.KeyID)) + "\n")
+	b.WriteString("\n" + st.dim(fmt.Sprintf("Fingerprints are keyed hashes (key %s, kept on this machine). Secrets found are shown only as fingerprints.", r.Fingerprint.KeyID)) + "\n")
 	_, err := io.WriteString(w, b.String())
 	return err
 }

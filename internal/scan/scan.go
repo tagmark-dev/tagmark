@@ -659,6 +659,8 @@ func typeRank(m rules.Match) int {
 	switch {
 	case m.Type != m.RuleID:
 		return 0 // refined by a classifier
+	case rules.ConfigOnly(m.RuleID):
+		return 3
 	case !wrapperRules[m.RuleID]:
 		return 1
 	}
@@ -689,21 +691,19 @@ func mostCommon(counts map[string]int) string {
 	return best
 }
 
-// redacted stands in a label for anything a rule matched there.
-const redacted = "[redacted]"
-
 // redactor makes the names a report takes from transcripts safe to print:
 // the working directory, the project folder, tool and MCP server names and
 // session IDs. Any of them can hold a credential (a token in a folder name,
 // a key pasted where a server name goes), and a report never shows one.
 // File paths are handled in scanFile: a path that matches is left out.
 type redactor struct {
-	sc   *rules.Scanner
-	done map[string]string
+	sc         *rules.Scanner
+	done       map[string]string
+	configDone map[string]string
 }
 
 func newRedactor(sc *rules.Scanner) *redactor {
-	return &redactor{sc: sc, done: map[string]string{}}
+	return &redactor{sc: sc, done: map[string]string{}, configDone: map[string]string{}}
 }
 
 // label returns s with every span a rule matches replaced.
@@ -714,54 +714,60 @@ func (r *redactor) label(s string) string {
 	if out, ok := r.done[s]; ok {
 		return out
 	}
-	out := cut(s, r.spans(s))
+	out := rules.Cut(s, r.spans(s))
 	r.done[s] = out
 	return out
 }
 
-// replacePathDelims replaces path and JSON-path punctuation with spaces
-// (preserving exact byte offsets) so rules whose regex requires a trailing
-// whitespace/quote/end-of-line delimiter still match secrets embedded inside
-// file paths, filenames, or JSON key paths (for example "/work/sk_live_.../a"
-// or "sk-ant-api03-...AA.jsonl").
-func replacePathDelims(s string) string {
-	b := []byte(s)
-	changed := false
-	for i, c := range b {
-		switch c {
-		case '/', '\\', '.', '[', ']', ':':
-			b[i] = ' '
-			changed = true
-		}
-	}
-	if !changed {
+// configLabel returns s with both provider-rule matches and config-only
+// detections (URL credentials, bearer headers, credential assignments)
+// replaced, so a config key or MCP server name that triggered a config
+// finding never prints the secret it matched.
+func (r *redactor) configLabel(s string) string {
+	if s == "" {
 		return s
 	}
-	return string(b)
-}
-
-func isPathSafe(sc *rules.Scanner, p string) bool {
-	if len(sc.Find(p, "")) > 0 {
-		return false
+	if out, ok := r.configDone[s]; ok {
+		return out
 	}
-	if alt := replacePathDelims(p); alt != p && len(sc.Find(alt, "")) > 0 {
-		return false
-	}
-	return true
-}
-
-func (r *redactor) spans(s string) [][2]int {
-	var out [][2]int
-	for _, m := range r.sc.Find(s, "") {
-		out = append(out, [2]int{m.Start, m.End})
-	}
-	if alt := replacePathDelims(s); alt != s {
-		for _, m := range r.sc.Find(alt, "") {
-			out = append(out, [2]int{m.Start, m.End})
+	spans := r.spans(s)
+	addConfig := func(offset int, sub string) {
+		for _, m := range rules.FindConfig(rules.ConfigEntry{Value: sub}) {
+			spans = append(spans, [2]int{offset + m.Start, offset + m.End})
 		}
 	}
+	addConfig(0, s)
+	// A key path like "mcpServers.https://host/s/<key>" joins the table name
+	// onto the scheme with ".", which hides the real scheme from FindConfig.
+	// Also scan each embedded URL starting at its scheme letters.
+	for at := 0; ; {
+		i := strings.Index(s[at:], "://")
+		if i < 0 {
+			break
+		}
+		sep := at + i
+		start := sep
+		for start > 0 {
+			c := s[start-1]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' {
+				start--
+				continue
+			}
+			break
+		}
+		if start > 0 && start < sep {
+			addConfig(start, s[start:])
+		}
+		at = sep + 3
+	}
+	out := rules.Cut(s, spans)
+	r.configDone[s] = out
 	return out
 }
+
+func isPathSafe(sc *rules.Scanner, p string) bool { return len(sc.NameSpans(p)) == 0 }
+
+func (r *redactor) spans(s string) [][2]int { return r.sc.NameSpans(s) }
 
 // folder cleans a project folder name. Claude Code names the folder after
 // the working directory with every character that is not a letter or digit
@@ -780,7 +786,7 @@ func (r *redactor) folder(name string, cwds map[string]int) string {
 			spans = append(spans, r.spans(cwd)...)
 		}
 	}
-	return cut(name, spans)
+	return rules.Cut(name, spans)
 }
 
 // namedAfter reports whether folder is cwd with some bytes turned into "-",
@@ -795,27 +801,6 @@ func namedAfter(folder, cwd string) bool {
 		}
 	}
 	return true
-}
-
-// cut replaces the given spans of s, which may overlap.
-func cut(s string, spans [][2]int) string {
-	if len(spans) == 0 {
-		return s
-	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
-	var b strings.Builder
-	at := 0
-	for i, sp := range spans {
-		if i == 0 || sp[0] > at {
-			b.WriteString(s[at:sp[0]])
-			b.WriteString(redacted)
-		}
-		if sp[1] > at {
-			at = sp[1]
-		}
-	}
-	b.WriteString(s[at:])
-	return b.String()
 }
 
 // cleaned returns the labels of s, redacted and sorted.

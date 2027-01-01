@@ -2,7 +2,7 @@
 
 **Find out which real secrets entered your AI coding agents' context — and when context escapes.**
 
-Tagmark is an open-source client for developers and teams using AI coding agents (Claude Code and Codex). Run `tagmark scan` offline to see which real credentials entered your agent sessions, audit local MCP/agent configs and guardrail posture, and catch transcript secrets that landed in repo files — without ever printing, storing, or transmitting a secret value.
+Tagmark is an open-source client for developers and teams using AI coding agents (Claude Code and Codex). Run `tagmark scan` offline to see which real credentials entered your agent sessions, audit local MCP/agent configs and guardrail posture, and catch transcript secrets that landed in repo files — with every secret it finds shown only as a fingerprint.
 
 ## Install
 
@@ -28,7 +28,7 @@ Download prebuilt binaries and SHA-256 checksums for macOS, Linux, and Windows f
 
 Anything in a session transcript has already been sent to the model provider (and to any tool or MCP server that saw it). Anything hardcoded in `.claude/settings.local.json` — such as tokens captured when approving a `Bash(...)` command — sits in your repository folder and leaks if that file is ever tracked in git.
 
-**Nothing leaves your machine.** `tagmark scan` runs completely offline and never prints, stores, or transmits a secret value. Each finding is shown as a keyed HMAC-SHA256 fingerprint (with a random key kept locally in `~/.config/tagmark/fingerprint.key`), a provider rule type, where it entered context, and one concrete fix per repo.
+**Nothing leaves your machine.** `tagmark scan` runs completely offline. Each finding is shown as a keyed HMAC-SHA256 fingerprint (with a random key kept locally in `~/.config/tagmark/fingerprint.key`), a provider rule type, where it entered context, and one concrete fix per repo.
 
 ```bash
 tagmark scan
@@ -60,12 +60,14 @@ Public by design (not near misses)
   4580671c  stripe-publishable-key    repo: github.com/acme/mobile-app
   6e65e27f  supabase-anon-key         repo: github.com/acme/mobile-app
 
-Run 'tagmark scan --locate <fingerprint>' to see file and line without printing the secret.
+Tip: Run tagmark scan --locate <fingerprint> --context (or --locate all --context) to see the redacted text around each finding.
 
-Fingerprints are keyed hashes (key 0eea2f5c, kept on this machine). No secret value is shown or stored.
+Fingerprints are keyed hashes (key 0eea2f5c, kept on this machine). Secrets found are shown only as fingerprints.
 ```
 
 ### Useful flags
+
+`--context` shows plain words only. The secret becomes `[REDACTED]`, and anything else on the line that is not a plain word becomes `***`. A password that reads like ordinary words can still show, so read the output before you share it.
 
 ```bash
 # Audit every finding in one pass with redacted single-line context and safe JWT claims:
@@ -94,11 +96,23 @@ tagmark scan --repo ""
 
 ### What it looks for
 
-- **Provider-specific credential patterns** (GitHub, GitLab, Linear, AWS, Slack, Stripe, npm, Doppler, Supabase service-role keys, JWTs, `Authorization` headers, and 200+ more), based on Gitleaks `8.30.1` plus Tagmark rules.
+- **Provider-specific credential patterns** (GitHub, GitLab, Linear, AWS access key IDs, Slack, Stripe, npm, Doppler, OpenAI, Anthropic, OpenRouter, Groq, xAI, Replicate, Resend, Vercel, Tailscale, Supabase service-role keys, JWTs, `Authorization` headers, and 200+ more), based on Gitleaks `8.30.1` plus Tagmark rules.
 - **No generic high-entropy noise.** `generic-api-key` is explicitly excluded because on real coding transcripts it produces tens of thousands of false positives.
 - **Deduplicated and rolled up.** One key seen across 40 turns, multiple rules, git worktrees, and nested subfolders is reported as one finding under one repo.
 - **Public-by-design keys separated.** Supabase anon/publishable keys, Firebase web config keys, and Stripe publishable keys are listed separately so they never inflate your near-miss count.
 - **`.claude/settings.local.json` checked separately.** Hardcoded secrets in `permissions.allow` Bash rules or `env` are reported in their own section alongside whether the file is tracked in git (checked by reading `.git/index` directly without spawning `git`), so local settings exposure is never confused with credentials already sent to a model provider.
+
+### What it does not look for
+
+Transcripts are checked for known key formats only. `tagmark scan` does **not** report these when they appear in a session:
+
+- Passwords, including database passwords and connection strings such as `postgres://user:password@host`.
+- Keys and tokens with no recognisable format, such as an AWS secret access key on its own or a JWT signing secret.
+- Secrets that are encoded, for example in base64.
+
+Agent and MCP config files get a wider check, because a value's name says what it is: bearer headers, keys and passwords in URLs, and hardcoded values with names like `API_KEY` or `PASSWORD` are reported even when the format is unknown.
+
+"No near misses found" means none of the known formats were found in what was read.
 
 ## `tagmark client audit`
 
@@ -143,7 +157,7 @@ tagmark client watch
 # Watch a specific client or PID for 60s and exit 3 on any HIGH alert:
 tagmark client watch --client claude-desktop --duration 60s --fail-on high --json
 
-# Opt-in loopback-only HTTP CONNECT proxy (no TLS MITM) for exact hostnames and zero polling gaps:
+# Opt-in loopback-only HTTP CONNECT proxy (no TLS MITM) for exact hostnames, with no gaps between polls:
 tagmark client watch --proxy -- claude
 tagmark client watch --proxy --proxy-addr 127.0.0.1:8888 --allow-host gateway.corp.internal
 
@@ -156,15 +170,16 @@ tagmark client watch --no-allowlist            # bypass saved allowlist & auto-d
 
 Configured remote MCP server hosts and custom model routes (from `.mcp.json`, `~/.claude.json`, `.claude/settings.json`, `~/.claude/settings.json`, `.codex/config.toml`, `~/.codex/config.toml`) plus saved `watch-allowlist.toml` entries are applied automatically and listed in the watch header unless `--no-allowlist` is passed.
 
-**OS limits (always shown in `Not evaluated`):** Unprivileged socket polling sees `IP:port` only (no TLS paths, headers, or SNI hostnames, and short `<interval` bursts can fall between polls), and cannot observe in-process syscalls or macOS XPC system daemons (such as `devicecheckd`). Adding `--proxy` gives exact `CONNECT host:port` hostnames with zero polling gaps while still never intercepting or decrypting TLS traffic.
+**OS limits (always shown in `Not evaluated`):** Unprivileged socket polling sees `IP:port` only (no TLS paths, headers, or SNI hostnames, and short `<interval` bursts can fall between polls), and cannot observe in-process syscalls or macOS XPC system daemons (such as `devicecheckd`). Adding `--proxy` gives exact `CONNECT host:port` hostnames with no gaps between polls, for traffic the client sends through the proxy, while still never intercepting or decrypting TLS traffic.
 
 ### Verifiable privacy and offline guarantees
 
-Tagmark's guarantees are enforced by automated tests you can run yourself (`go test ./...`):
+These guarantees are checked by automated tests you can run yourself (`go test ./...`):
 
 - **Strict network isolation (`TestDependencies`):** The only third-party dependency in the entire client is `github.com/BurntSushi/toml`. Go's import graph verifies that `internal/scan`, `internal/clientaudit`, `internal/clientwatch`, `internal/transcript`, `internal/rules`, `internal/report`, `internal/route`, and `internal/hook` cannot import `net` or `net/*` (beyond pure value-type `net/netip` IP/CIDR parsing). Only `internal/sender` and the isolated loopback-only `internal/watchproxy` (and `cmd/tagmark`) may use network I/O.
-- **Zero secret values emitted (`TestBinaryLeaksNoSecretValues`):** Builds the real binary, runs `scan` and `--locate` in text and JSON modes over fixture transcripts and `.claude/settings.local.json`, and asserts that no 8-character fragment of any fixture secret appears in stdout, stderr, or any file written to disk.
-- **Silence is never green (`TestNothingFoundIsNotGreen`):** Every report names what was *not* evaluated (unparseable lines, unreadable files, transcript retention, other machines) and never claims a machine is "safe" or "clean".
+- **No matched secret is printed or stored (`TestBinaryLeaksNoSecretValues`):** Builds the real binary, runs `scan` and `--locate` in text and JSON modes over fixture transcripts and `.claude/settings.local.json`, and asserts that no 8-character fragment of any fixture secret appears in stdout, stderr, or any file written to disk.
+- **Names are checked before they are queued (`TestNamesWithSecretsNeverReachTheQueue`):** For the hosted beta, repo, branch and MCP server names with a known secret format in them are cut before they are written to the queue. A password with no known format in a branch name is not recognised.
+- **Silence is never green (`TestNothingFoundIsNotGreen`):** Reports name what was *not* evaluated (unparseable lines, unreadable files, repo files over 1 MB, build and dependency folders, transcript retention, other machines) and never claim a machine is "safe" or "clean".
 
 ### What it is not
 
@@ -179,7 +194,7 @@ Tagmark's guarantees are enforced by automated tests you can run yourself (`go t
 | **License / Price** | Apache 2.0, free forever | Waitlist open at [tagmark.dev](https://tagmark.dev) |
 | **Runs** | Locally on your machine (`scan` & `client audit` 100% offline; `client watch` zero-root passive or opt-in loopback `--proxy`) | Lightweight local hooks + hosted canary listeners |
 | **Detects** | Real secrets in agent transcripts and configs, agent posture & context-to-code exposure, client-layer update diffs (blobs, Wasm/native modules, macOS entitlements, privacy keys, endpoints), and runtime client egress, localhost probing, and idle beacons | Active external use of per-session canaries (provider leaks, reseller/router logging, downstream scrapers), CI route probes, and 90-day route & MCP blast-radius inventory |
-| **Leaves your machine** | Nothing | Metadata only (session ID, repo, stripped route, MCP server identities, canary ID) — never prompts, code, or secret values |
+| **Leaves your machine** | Nothing | Metadata only: session ID, start and end times, machine ID, agent name, settings hash, repo, branch, commit, stripped route, MCP server identities, canary ID, hook errors and client version. Never prompts or code |
 
 See [docs/threat-model.md](docs/threat-model.md) for the exact threat model and data-flow table.
 

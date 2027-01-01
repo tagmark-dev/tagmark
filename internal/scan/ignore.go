@@ -110,7 +110,7 @@ func ValidateIgnoreReason(reason string, set *rules.Set) error {
 	}
 	if set != nil {
 		sc := set.NewScanner()
-		if len(sc.Find(reason, "")) > 0 || (replacePathDelims(reason) != reason && len(sc.Find(replacePathDelims(reason), "")) > 0) {
+		if ReasonHoldsSecret(reason, sc) {
 			return fmt.Errorf("reason looks like it contains a secret value; describe the context without pasting the credential")
 		}
 	}

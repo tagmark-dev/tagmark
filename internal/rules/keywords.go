@@ -5,15 +5,21 @@ package rules
 // Input is folded to lowercase ASCII as it is read, matching Gitleaks, which
 // lowercases the text before its keyword check.
 type acMatcher struct {
-	next [][256]int32
-	out  [][]int32
+	next   [][256]int32
+	out    [][]int32
+	kwLens []int
 }
 
 func newAC(patterns []string) *acMatcher {
-	m := &acMatcher{next: make([][256]int32, 1), out: make([][]int32, 1)}
+	m := &acMatcher{
+		next:   make([][256]int32, 1),
+		out:    make([][]int32, 1),
+		kwLens: make([]int, len(patterns)),
+	}
 	// State 0 is the root and is never a child, so 0 also means "no edge"
 	// while the trie is being built.
 	for id, p := range patterns {
+		m.kwLens[id] = len(p)
 		s := int32(0)
 		for i := 0; i < len(p); i++ {
 			c := p[i]
@@ -71,4 +77,26 @@ func (m *acMatcher) scan(text string, seen []bool) bool {
 		}
 	}
 	return found
+}
+
+// hitSpans returns the [start, end) byte span of every keyword occurrence in
+// text. Used by NameSpans to skip inputs and delimiter slices that hold no
+// keyword at all.
+func (m *acMatcher) hitSpans(text string) [][2]int {
+	var hits [][2]int
+	s := int32(0)
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		s = m.next[s][c]
+		if o := m.out[s]; o != nil {
+			end := i + 1
+			for _, id := range o {
+				hits = append(hits, [2]int{end - m.kwLens[id], end})
+			}
+		}
+	}
+	return hits
 }

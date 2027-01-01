@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tagmark-dev/tagmark/internal/clientaudit"
+	"github.com/tagmark-dev/tagmark/internal/rules"
 )
 
 func TestParsePSOutputAndProcessTreeMatching(t *testing.T) {
@@ -426,5 +427,33 @@ func TestAllowlistFileAndMCPConfigHostDiscovery(t *testing.T) {
 	}
 	if _, hasLoopback := gotHosts["127.0.0.1"]; hasLoopback {
 		t.Error("loopback MCP URL should not be added to external host allowlist")
+	}
+}
+
+func TestValidateAllowReasonMatchesIgnoreRules(t *testing.T) {
+	set, err := rules.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat := "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5"
+	for _, bad := range []string{
+		"DB_PASSWORD=Tr0ub4dorNeighbour",
+		"postgres://app:sw0rdfish@db/app",
+		"work_" + pat + "_old",
+		"password: 6ee4f78a1b2c3d4e5f60718293a4b5c6d7e8f901",
+	} {
+		if ValidateAllowReason(bad, set) == nil {
+			t.Errorf("ValidateAllowReason accepted %q", bad)
+		}
+	}
+	for _, good := range []string{
+		"",
+		"GitHub MCP server",
+		"internal LiteLLM gateway for staging",
+		"allowlisted for https://github.com/acme/app/issues/12345",
+	} {
+		if err := ValidateAllowReason(good, set); err != nil {
+			t.Errorf("ValidateAllowReason refused %q: %v", good, err)
+		}
 	}
 }
