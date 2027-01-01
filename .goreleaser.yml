@@ -6,6 +6,7 @@ before:
   hooks:
     - go mod verify
     - go test -short -count=1 ./...
+    - go test -count=1 -run TestBinaryLeaksNoSecretValues ./cmd/tagmark
 
 builds:
   - id: tagmark
@@ -24,6 +25,12 @@ builds:
     goarch:
       - amd64
       - arm64
+    hooks:
+      post:
+        - cmd: ./scripts/sign-macos.sh {{ .Path }}
+          env:
+            - TARGET_OS={{ .Os }}
+            - IS_SNAPSHOT={{ .IsSnapshot }}
 
 archives:
   - id: default
@@ -64,9 +71,3 @@ homebrew_casks:
       name: tagmark-release
       email: release@tagmark.dev
     skip_upload: '{{ if not (index .Env "HOMEBREW_TAP_TOKEN") }}true{{ else }}auto{{ end }}'
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/tagmark"]
-          end

@@ -37,7 +37,7 @@ import (
 )
 
 // version is set at release time with -ldflags.
-var version = "0.3.1-dev"
+var version = "0.3.2-dev"
 
 const usage = `Usage:
   tagmark scan [--path DIR] [--codex-path DIR] [--repo DIR] [--locate all|FP[,FP...]]

@@ -1,9 +1,15 @@
+# Official releases are signed and notarized locally on macOS via `make release`
+# (see scripts/sign-macos.sh and .goreleaser.yml). Keep this workflow manual so
+# pushing a release tag never races with a local signed release.
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      skip_macos_sign:
+        description: "Allow unsigned macOS binaries on Linux runner"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -31,3 +37,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SKIP_MACOS_SIGN: ${{ inputs.skip_macos_sign && '1' || '0' }}
